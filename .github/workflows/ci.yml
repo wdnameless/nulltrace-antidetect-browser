@@ -189,7 +189,13 @@ jobs:
         run: npx tauri build --target aarch64-apple-darwin --bundles app
 
       - name: Test Tauri Rust shell
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: |
+          # cargo test builds for the Intel host; Tauri's build script checks the
+          # externalBin name for that host triple, so stage the vendored arm64
+          # sidecar under the host name for the test build only.
+          cp src-tauri/binaries/node-aarch64-apple-darwin src-tauri/binaries/node-x86_64-apple-darwin
+          cargo test --manifest-path src-tauri/Cargo.toml
+          rm -f src-tauri/binaries/node-x86_64-apple-darwin
 
       - name: Verify the bundle is pristine and correctly signed
         run: |

@@ -242,7 +242,7 @@ jobs:
   build-app-cross:
     name: Build the macOS app bundle cross (macos-15-intel -> arm64)
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -289,9 +289,6 @@ jobs:
       - name: Build the arm64 app bundle
         run: npx tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Test Tauri Rust shell
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
       - name: Inspect the cross-built bundle
         run: |
           APP=src-tauri/target/aarch64-apple-darwin/release/bundle/macos/NullTrace.app
@@ -315,6 +312,15 @@ jobs:
           path: |
             dist-release/*macos-arm64*
           if-no-files-found: error
+
+      - name: Test Tauri Rust shell
+        run: |
+          # cargo test builds for the Intel host; Tauri's build script checks the
+          # externalBin name for that host triple, so stage the vendored arm64
+          # sidecar under the host name for the test build only.
+          cp src-tauri/binaries/node-aarch64-apple-darwin src-tauri/binaries/node-x86_64-apple-darwin
+          cargo test --manifest-path src-tauri/Cargo.toml
+          rm -f src-tauri/binaries/node-x86_64-apple-darwin
 
   release-dry-run:
     name: Release rehearsal (${{ matrix.os }})
