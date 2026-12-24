@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { api, type NotificationItem } from '../api';
+import { api, type EngineStatus, type NotificationItem } from '../api';
 import { subscribeToEvents } from '../eventsStream';
 
 function BellIcon({ size = 18 }: { size?: number }) {
@@ -30,12 +30,23 @@ function formatTime(ts: number): string {
   }
 }
 
+function formatProgressBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
+  const mb = bytes / 1024 / 1024;
+  return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+}
+
 export function NotificationBell(): React.ReactElement {
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unread, setUnread] = useState(0);
   const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [installing, setInstalling] = useState<Record<string, { notificationId: string; version: string }>>({});
+  const installingRef = useRef<Record<string, { notificationId: string; version: string }>>({});
+  installingRef.current = installing;
+  const [engineStatuses, setEngineStatuses] = useState<Record<string, EngineStatus>>({});
+  const [engineErrors, setEngineErrors] = useState<Record<string, string>>({});
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const installingCount = Object.keys(installing).length;
 
   const refresh = useCallback(async () => {
     try {
@@ -67,6 +78,60 @@ export function NotificationBell(): React.ReactElement {
       unsubscribe();
     };
   }, [refresh]);
+
+  useEffect(() => {
+    if (!open && installingCount === 0) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await api.engines();
+        if (cancelled || res.code !== 0 || !res.data) return;
+        const statuses = res.data.engines || [];
+        setEngineStatuses((prev) => {
+          const next = { ...prev };
+          for (const status of statuses) next[status.engineId] = status;
+          return next;
+        });
+        const current = installingRef.current;
+        const finished: Array<{ engineId: string; error?: string }> = [];
+        for (const [engineId, target] of Object.entries(current)) {
+          const status = statuses.find((s) => s.engineId === engineId);
+          if (!status) continue;
+          const p = status.progress;
+          if (p && !p.running && p.error) {
+            finished.push({ engineId, error: p.error });
+          } else if (status.installedVersion === target.version) {
+            finished.push({ engineId });
+          } else if (p && !p.running && p.total > 0 && p.received >= p.total) {
+            finished.push({ engineId });
+          }
+        }
+        if (finished.length > 0) {
+          setInstalling((prev) => {
+            const next = { ...prev };
+            for (const done of finished) delete next[done.engineId];
+            return next;
+          });
+          const failures = finished.filter((f) => f.error);
+          if (failures.length > 0) {
+            setEngineErrors((prev) => {
+              const next = { ...prev };
+              for (const failure of failures) next[failure.engineId] = failure.error || 'Update failed';
+              return next;
+            });
+          }
+        }
+      } catch {
+        // A transient status error should not hide the in-flight download.
+      }
+    };
+    void tick();
+    const interval = setInterval(() => { void tick(); }, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [open, installingCount]);
 
   useEffect(() => {
     if (!open) return;
@@ -106,23 +171,38 @@ export function NotificationBell(): React.ReactElement {
 
   const installEngine = async (item: NotificationItem) => {
     if (!item.action || item.action.type !== 'engine-install') return;
-    setBusy(item.id);
+    const { engineId, version } = item.action;
+    setEngineErrors((prev) => {
+      if (!(engineId in prev)) return prev;
+      const next = { ...prev };
+      delete next[engineId];
+      return next;
+    });
+    setInstalling((prev) => ({
+      ...prev,
+      [engineId]: { notificationId: item.id, version },
+    }));
+    void markRead(item);
     try {
-      await api.engineInstall(item.action.engineId, item.action.version);
-      await markRead(item);
+      await api.engineInstall(engineId, version);
     } catch (err) {
+      setInstalling((prev) => {
+        const next = { ...prev };
+        delete next[engineId];
+        return next;
+      });
+      const message = err instanceof Error ? err.message : String(err);
+      setEngineErrors((prev) => ({ ...prev, [engineId]: message }));
       setItems((prev) => [
         {
           id: `local-${Date.now()}`,
           kind: 'engine-error',
           title: 'Update failed to start',
-          body: err instanceof Error ? err.message : String(err),
+          body: message,
           createdAt: Date.now(),
         },
         ...prev,
       ]);
-    } finally {
-      setBusy(null);
     }
   };
 
@@ -171,16 +251,68 @@ export function NotificationBell(): React.ReactElement {
                 </div>
                 <div className="notification-item__title">{item.title}</div>
                 {item.body ? <div className="notification-item__body">{item.body}</div> : null}
-                {item.action?.type === 'engine-install' ? (
-                  <button
-                    type="button"
-                    className="notification-item__action"
-                    disabled={busy === item.id}
-                    onClick={(ev) => { ev.stopPropagation(); void installEngine(item); }}
-                  >
-                    {busy === item.id ? 'Starting…' : `Install ${item.action.version}`}
-                  </button>
-                ) : null}
+                {item.action?.type === 'engine-install' ? (() => {
+                  const action = item.action;
+                  if (!action || action.type !== 'engine-install') return null;
+                  const { engineId, version } = action;
+                  const status = engineStatuses[engineId];
+                  const progress = status?.progress;
+                  const error = engineErrors[engineId] ?? (progress && !progress.running ? progress.error : undefined);
+                  const isInstalling = Boolean(installing[engineId]);
+                  const installed = status?.installedVersion === version;
+                  if (isInstalling) {
+                    const total = progress?.total && progress.total > 0 ? progress.total : 0;
+                    const received = Math.max(0, progress?.received ?? 0);
+                    const percent = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null;
+                    const label = !progress
+                      ? `Preparing ${version}…`
+                      : percent !== null && percent >= 100
+                        ? `Installing ${version}…`
+                        : `Downloading ${version}…`;
+                    return (
+                      <div className="notification-item__progress" data-testid="engine-progress">
+                        <div className="notification-item__progress-info">
+                          <span>{label}</span>
+                          <span>
+                            {total > 0 ? `${percent}% · ${formatProgressBytes(received)} / ${formatProgressBytes(total)}` : '…'}
+                          </span>
+                        </div>
+                        <div className="notification-item__progress-track" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined} aria-label={`Installing ${version}`}>
+                          <div
+                            className={`notification-item__progress-fill${percent === null ? ' notification-item__progress-fill--indeterminate' : ''}`}
+                            style={percent !== null ? { width: `${percent}%` } : undefined}
+                          />
+                        </div>
+                      </div>
+                    );
+                  }
+                  if (error) {
+                    return (
+                      <>
+                        <div className="notification-item__progress-error" role="alert">{error}</div>
+                        <button
+                          type="button"
+                          className="notification-item__action"
+                          onClick={(ev) => { ev.stopPropagation(); void installEngine(item); }}
+                        >
+                          Retry {version}
+                        </button>
+                      </>
+                    );
+                  }
+                  if (installed) {
+                    return <div className="notification-item__installed">Installed {version}</div>;
+                  }
+                  return (
+                    <button
+                      type="button"
+                      className="notification-item__action"
+                      onClick={(ev) => { ev.stopPropagation(); void installEngine(item); }}
+                    >
+                      Install {version}
+                    </button>
+                  );
+                })() : null}
                 {item.link ? (
                   <a
                     className="notification-item__link"

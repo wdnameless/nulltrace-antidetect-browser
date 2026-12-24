@@ -1,4 +1,13 @@
 # Changelog
+## [0.6.94] - 2026-12-24
+
+### Fixed — update install progress bar; new brand icon; Fury windows wear the app icon
+
+- **Install progress in the notification bell.** Pressing Install now shows a live progress bar with percentage and downloaded/total bytes, driven by `/api/v1/engines` polling while an install is active. Progress remains visible when the panel is closed, failures surface inline with Retry, and a completed install switches to `Installed <version>`.
+- **Preflight install errors are recorded.** Failures before the download begins (release lookup, missing digest, version mismatch) now store an engine error and produce an `engine-error` notification instead of silently leaving the install looking hung.
+- **New NullTrace brand icon.** All brand, taskbar, tray, installer, favicon, `.ico`, `.icns` and `.png` assets are generated from the new pirate-and-phone mark (`assets/brand/nulltrace-icon-source.webp`). The sidebar brand mark uses the same generated asset.
+- **Fury windows use our icon on Windows.** The Fury carrier loads `resources/icon.ico` and applies it with `WM_SETICON` (big and small) to the Fury browser window as it appears; the Fury binary itself is untouched. `resources/icon.ico` is shipped in both the Tauri installer and portable launcher.
+
 ## [0.6.93] - 2026-12-24
 
 ### Added — Fury and Camoucat cores, update tracking, notification bell, agent aura

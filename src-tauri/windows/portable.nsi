@@ -37,6 +37,7 @@ SetCompressor /SOLID "zlib"
 !define NODEBINARYSRCPATH "{{node_binary_path}}"
 !define OUTFILE "{{out_file}}"
 !define KEYRINGSRCPATH "{{keyring_path}}"
+!define APPICONSRCPATH "{{app_icon_path}}"
 ; The extraction root, BESIDE the launcher rather than under %LOCALAPPDATA%, so the operator's
 ; folder is self-contained. Defined here at file scope because the build script substitutes
 ; `CreateDirectory`/`SetOutPath` lines that reference it.
@@ -96,6 +97,8 @@ Section "Main"
   CreateDirectory "${RUNTIME_DIR}\resources"
   SetOutPath "${RUNTIME_DIR}\resources"
   File "/oname=release-keyring.json" "${KEYRINGSRCPATH}"
+  ; Windows browser windows get the app icon at runtime via WM_SETICON.
+  File "/oname=icon.ico" "${APPICONSRCPATH}"
 
   ; Built backend + renderer, one file at a time (see the header for why).
 {{#each dist_files}}

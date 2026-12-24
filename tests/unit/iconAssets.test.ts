@@ -25,8 +25,7 @@ describe('NullTrace Icon Assets & Specifications', () => {
     expect(trimmed.startsWith('<svg')).toBe(true);
     expect(trimmed.endsWith('</svg>')).toBe(true);
     expect(content).toContain('viewBox="0 0 1024 1024"');
-    expect(content).toContain('<circle cx="512" cy="512"');
-    expect(content).toContain('feTurbulence');
+    expect(content).toContain('<image width="1024" height="1024" href="data:image/png;base64,');
   });
 
   it('All generated PNG assets exist with exact expected dimensions', () => {

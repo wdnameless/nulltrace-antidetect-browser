@@ -187,6 +187,22 @@ export function buildFuryCoreConfig(
   return config;
 }
 
+export function resolveBrandWindowIcon(): string | null {
+  const resources = process.env.ANTIDETECT_TARGET_RESOURCES_DIR;
+  const candidates: Array<string | undefined> = [
+    process.env.ANTIDETECT_BRAND_ICON,
+    resources ? path.join(resources, 'resources', 'icon.ico') : undefined,
+    resources ? path.join(resources, 'icon.ico') : undefined,
+    path.join(process.cwd(), 'resources', 'icon.ico'),
+    path.resolve(__dirname, '../../../resources/icon.ico'),
+    path.resolve(__dirname, '../../../../resources/icon.ico'),
+    path.join(process.cwd(), 'assets', 'brand', 'nulltrace-icon.ico'),
+    path.resolve(__dirname, '../../../assets/brand/nulltrace-icon.ico'),
+    path.resolve(__dirname, '../../../../assets/brand/nulltrace-icon.ico'),
+  ];
+  return candidates.find((candidate) => Boolean(candidate && fs.existsSync(candidate))) ?? null;
+}
+
 export function isFuryExecutable(executable: string): boolean {
   const normalized = executable.replace(/\\/g, '/').toLowerCase();
   return (
@@ -234,6 +250,46 @@ public static class FuryCarrier {
   static extern bool CloseHandle(IntPtr hObject);
   [DllImport("kernel32.dll", SetLastError=true)]
   public static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")]
+  static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+  [DllImport("user32.dll")]
+  static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern IntPtr LoadImage(IntPtr hInst, string name, uint type, int cx, int cy, uint flags);
+  [DllImport("user32.dll")]
+  static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")]
+  static extern int GetSystemMetrics(int index);
+  static void ApplyWindowIcon(uint pid, IntPtr process, string iconPath) {
+    if (string.IsNullOrEmpty(iconPath) || !System.IO.File.Exists(iconPath)) return;
+    IntPtr big = LoadImage(IntPtr.Zero, iconPath, 1, GetSystemMetrics(11), GetSystemMetrics(12), 0x10);
+    if (big == IntPtr.Zero) big = LoadImage(IntPtr.Zero, iconPath, 1, 0, 0, 0x10);
+    IntPtr small = LoadImage(IntPtr.Zero, iconPath, 1, GetSystemMetrics(49), GetSystemMetrics(50), 0x10);
+    if (small == IntPtr.Zero) small = LoadImage(IntPtr.Zero, iconPath, 1, 0, 0, 0x10);
+    if (big == IntPtr.Zero && small == IntPtr.Zero) return;
+    DateTime deadline = DateTime.UtcNow.AddSeconds(20);
+    DateTime lastApplied = DateTime.MinValue;
+    while (DateTime.UtcNow < deadline) {
+      bool applied = false;
+      EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+        uint windowPid;
+        GetWindowThreadProcessId(hWnd, out windowPid);
+        if (windowPid == pid && IsWindowVisible(hWnd)) {
+          if (big != IntPtr.Zero) SendMessage(hWnd, 0x80, new IntPtr(1), big);
+          if (small != IntPtr.Zero) SendMessage(hWnd, 0x80, new IntPtr(0), small);
+          applied = true;
+        }
+        return true;
+      }, IntPtr.Zero);
+      if (applied) lastApplied = DateTime.UtcNow;
+      if (lastApplied != DateTime.MinValue && (DateTime.UtcNow - lastApplied).TotalSeconds >= 2) break;
+      if (lastApplied == DateTime.MinValue && WaitForSingleObject(process, 0) == 0) break;
+      System.Threading.Thread.Sleep(150);
+    }
+  }
   static string Q(string s) {
     if (s.Length == 0) return "\"\"";
     if (s.IndexOfAny(new[]{' ','\t','"','\n','\r'}) < 0) return s;
@@ -246,7 +302,7 @@ public static class FuryCarrier {
     }
     b.Append('\\', backslashes * 2); b.Append('"'); return b.ToString();
   }
-  public static int Run(string exe, string[] args, IntPtr inherited) {
+  public static int Run(string exe, string[] args, IntPtr inherited, string iconPath) {
     var cmd = new StringBuilder(); cmd.Append(Q(exe));
     foreach (string a in args) { cmd.Append(' '); cmd.Append(Q(a)); }
     STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
@@ -254,6 +310,7 @@ public static class FuryCarrier {
     if (!CreateProcessW(exe, cmd, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, null, ref si, out pi))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
     try {
+      ApplyWindowIcon(pi.dwProcessId, pi.hProcess, iconPath);
       WaitForSingleObject(pi.hProcess, 0xFFFFFFFF);
       uint code; GetExitCodeProcess(pi.hProcess, out code); return unchecked((int)code);
     } finally { CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
@@ -267,7 +324,8 @@ try {
   $handle = $fs.SafeFileHandle.DangerousGetHandle()
   [void][FuryCarrier]::SetHandleInformation($handle, 1, 1)
   $all = @($job.args) + @("--fury-fp-file-handle=$($handle.ToInt64())")
-  $code = [FuryCarrier]::Run([string]$job.exe, [string[]]$all, $handle)
+  $iconPath = if ($job.iconPath) { [string]$job.iconPath } else { '' }
+  $code = [FuryCarrier]::Run([string]$job.exe, [string[]]$all, $handle, $iconPath)
   Remove-Item -LiteralPath $job.configPath -Force -ErrorAction SilentlyContinue
   exit $code
 } finally { $fs.Dispose() }
@@ -284,11 +342,16 @@ function psHelperPath(): string {
   return file;
 }
 
-export function spawnFuryProcess(executable: string, args: string[], config: Record<string, unknown>): ChildProcess {
+export function spawnFuryProcess(
+  executable: string,
+  args: string[],
+  config: Record<string, unknown>,
+  iconPath: string | null = resolveBrandWindowIcon()
+): ChildProcess {
   const { file, json } = writeTempConfig(config);
   if (process.platform === 'win32') {
     const job = path.join(os.tmpdir(), `nt-fury-job-${process.pid}-${crypto.randomUUID()}.json`);
-    fs.writeFileSync(job, JSON.stringify({ exe: executable, args, configPath: file }), 'utf8');
+    fs.writeFileSync(job, JSON.stringify({ exe: executable, args, configPath: file, iconPath: iconPath ?? '' }), 'utf8');
     try {
       return spawn(
         'powershell.exe',

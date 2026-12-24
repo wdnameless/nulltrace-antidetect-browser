@@ -348,20 +348,42 @@ export async function installEngine(engineId: EngineId, desiredVersion?: string)
   const def = ENGINE_DEFINITIONS[engineId];
   const existing = progress.get(engineId);
   if (existing?.running) throw new Error(`${def.label} install is already running`);
-  const release = await fetchEngineRelease(engineId);
+  let release: EngineRelease | null = null;
+  try {
+    release = await fetchEngineRelease(engineId);
+    if (!release) throw new Error(`No ${def.label} release asset for ${platform()}`);
+    if (desiredVersion && release.version !== desiredVersion) {
+      throw new Error(`Latest ${def.label} release is ${release.version}, not ${desiredVersion}`);
+    }
+    const installed = getInstalledEngineInfo(engineId);
+    if (installed.installedVersion && compareEngineVersions(installed.installedVersion, release.version) >= 0) {
+      const info = await checkEngineUpdate(engineId);
+      progress.delete(engineId);
+      return info;
+    }
+    if (!release.sha256) {
+      throw new Error(`${def.label} asset has no SHA-256 digest; refusing an unverifiable core`);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const version = release?.version ?? desiredVersion ?? 'unknown';
+    progress.set(engineId, {
+      running: false,
+      engineId,
+      version,
+      received: 0,
+      total: release?.size ?? 0,
+      error: message,
+    });
+    addNotification({
+      kind: 'engine-error',
+      title: `${def.label} update failed`,
+      body: message,
+      dedupeKey: `engine-error:${engineId}:${version}:${message}`,
+    });
+    throw err;
+  }
   if (!release) throw new Error(`No ${def.label} release asset for ${platform()}`);
-  if (desiredVersion && release.version !== desiredVersion) {
-    throw new Error(`Latest ${def.label} release is ${release.version}, not ${desiredVersion}`);
-  }
-  const installed = getInstalledEngineInfo(engineId);
-  if (installed.installedVersion && compareEngineVersions(installed.installedVersion, release.version) >= 0) {
-    const info = await checkEngineUpdate(engineId);
-    progress.delete(engineId);
-    return info;
-  }
-  if (!release.sha256) {
-    throw new Error(`${def.label} asset has no SHA-256 digest; refusing an unverifiable core`);
-  }
 
   const root = getEngineRoot(CHROMIUM_DIR, engineId);
   fs.mkdirSync(root, { recursive: true });

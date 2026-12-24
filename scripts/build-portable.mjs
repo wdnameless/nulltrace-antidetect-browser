@@ -52,6 +52,7 @@ const nodeExe = path.join(ROOT, 'src-tauri', 'binaries', 'node-x86_64-pc-windows
 const distDir = path.join(ROOT, 'dist');
 const mcpDistDir = path.join(ROOT, 'mcp', 'dist');
 const keyringPath = path.join(ROOT, 'resources', 'release-keyring.json');
+const appIconPath = path.join(ROOT, 'resources', 'icon.ico');
 // The launcher's own icon. Tauri's bundler applies `bundle.icon` to the shell and the
 // installers it generates, but this portable launcher is compiled by our own NSIS template —
 // nothing else was putting the mark on it, so it shipped with the NSIS default.
@@ -63,6 +64,7 @@ for (const [label, p] of [
   ['dist/ (backend + renderer)', distDir],
   ['mcp/dist (MCP server)', mcpDistDir],
   ['release keyring', keyringPath],
+  ['app icon', appIconPath],
   ['launcher icon', iconPath],
 ]) {
   if (!fs.existsSync(p)) {
@@ -215,6 +217,7 @@ let nsi = template
   .replace(/\{\{main_binary_path\}\}/g, nsisPath(shellExe))
   .replace(/\{\{node_binary_path\}\}/g, nsisPath(nodeExe))
   .replace(/\{\{keyring_path\}\}/g, nsisPath(keyringPath))
+  .replace(/\{\{app_icon_path\}\}/g, nsisPath(appIconPath))
   .replace(/\{\{icon_path\}\}/g, nsisPath(iconPath))
   .replace(/\{\{out_file\}\}/g, nsisPath(outFile));
 

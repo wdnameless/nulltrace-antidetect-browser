@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NullTrace",
-  "version": "0.6.93",
+  "version": "0.6.94",
   "identifier": "com.antidetect.browser",
   "build": {
     "frontendDist": "http://127.0.0.1:50325"
@@ -37,7 +37,8 @@
     "resources": {
       "../dist": "dist",
       "../mcp/dist": "mcp/dist",
-      "../resources/release-keyring.json": "resources/release-keyring.json"
+      "../resources/release-keyring.json": "resources/release-keyring.json",
+      "../resources/icon.ico": "resources/icon.ico"
     },
     "externalBin": [
       "binaries/node"
