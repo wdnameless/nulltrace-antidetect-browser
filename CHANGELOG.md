@@ -1,4 +1,14 @@
 # Changelog
+## [0.6.95] - 2026-12-24
+
+### Fixed — macOS portable release restored; stealth detection leaks closed
+
+- **macOS release builds again.** GitHub retired `macos-14` on 2 Nov 2026; since v0.6.91 the macOS job was cancelled before allocation with `The configuration 'macos-14-arm64-us-default' is not supported`. The release and probe workflows now use the supported Apple Silicon runner `macos-15` (`macos-15-intel` stays the x86_64 control). The publishing job waits for `release-macos` with an `always()` guard plus success checks on `test`/`sdk`, so the macOS zip is attached to the same release while a failed macOS job still cannot withhold the Windows updater.
+- **macOS sidecar lookup.** `resolve_node_path` now also checks `node-aarch64-apple-darwin` (the name `vendor:node` installs on Apple Silicon) alongside the legacy x86_64 candidate. Verified by a `macos-15-arm64` CI build: bundled `node` and `NullTrace` shell are arm64, `codesign --verify --deep --strict` passes, and the portable `NullTrace-<version>-macos-arm64.zip` is produced.
+- **JS stealth layer no longer detectable cross-realm.** Hook wrappers are callable Proxies: native `Function.prototype.toString` returns `[native code]` even from a fresh iframe/worker realm, wrappers keep only `length`/`name`, cyclic prototype graphs are rejected like native functions, WebIDL getters perform engine brand checks, and navigator/media/speech/gpu methods hook the prototype instead of creating own properties. Audio JS noise stands down when the kernel covers audio; the extension also injects into `about:blank`/fallback frames. CreepJS: 0 lies, 0% headless, 0% stealth; PixelScan: No masking detected; BrowserScan: Bot Normal, authenticity 100%.
+- **Platform and font coherence.** The stealth logical platform now derives from the selected fingerprint family instead of always defaulting to Windows, removing the Windows UA + Apple GPU contradiction on macOS families. Fury receives the wrong-OS `fontsHidden` blocklist instead of an empty array that overrode its allowlist.
+- **Docs corrected.** README now describes the actual macOS portable `.zip` artifact and the supported `macos-15` runner.
+
 ## [0.6.94] - 2026-12-24
 
 ### Fixed — update install progress bar; new brand icon; Fury windows wear the app icon
