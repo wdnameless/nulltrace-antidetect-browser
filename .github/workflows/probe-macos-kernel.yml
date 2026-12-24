@@ -259,14 +259,38 @@ jobs:
         with:
           targets: aarch64-apple-darwin
 
+      - name: Inject publisher Google Drive secret
+        env:
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GDRIVE_CLIENT_SECRET)) {
+            Write-Host 'GDRIVE_CLIENT_SECRET not set; building without a shipped secret.'
+            exit 0
+          }
+          $file = 'src/main/config.ts'
+          $text = [IO.File]::ReadAllText($file)
+          $needle = "process.env.SHIPPED_GDRIVE_CLIENT_SECRET || ''"
+          if (-not $text.Contains($needle)) { throw 'Ship-secret injection point not found; refusing to guess.' }
+          $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GDRIVE_CLIENT_SECRET))
+          $replacement = "process.env.SHIPPED_GDRIVE_CLIENT_SECRET || Buffer.from('$b64', 'base64').toString('utf8')"
+          [IO.File]::WriteAllText($file, $text.Replace($needle, $replacement))
+          Write-Host 'Shipped secret injected into the build tree.'
+
       - name: Vendor the Node sidecar (arm64)
         run: node scripts/vendor-node.mjs --target node-aarch64-apple-darwin
 
       - name: Build backend and renderer
         run: npm run build && npm run copy:prod-deps
 
+      - name: Unit tests
+        run: npm test
+
       - name: Build the arm64 app bundle
         run: npx tauri build --target aarch64-apple-darwin --bundles app
+
+      - name: Test Tauri Rust shell
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Inspect the cross-built bundle
         run: |

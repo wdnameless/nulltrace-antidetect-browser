@@ -98,21 +98,16 @@ jobs:
     # path exactly as it was — which is what its own tests assert — and gives
     # macOS its own.
     #
-    # `macos-15` is Apple Silicon (M1, arm64), confirmed by the runner's banner
-    # ("Image: macos-15-arm64"). GitHub retired `macos-14` on 2 Nov 2026; jobs
-    # requesting it are cancelled before allocation with
-    # "The configuration 'macos-14-arm64-us-default' is not supported".
-    # The macOS SDK exists only on macOS, so this is the only way to produce
-    # the artefact at all; Windows cannot cross-compile to it.
-    #
-    # Measured before this job was written (run 35494974446): the pinned kernel
-    # image is native
-    # arm64 and its stealth holds on M1, so an Apple Silicon artefact is a
-    # working product here
-    # rather than a speculative one.
+    # `macos-15-intel` is the x86_64 image; the arm64 app is cross-compiled
+    # with the aarch64-apple-darwin Rust target and the arm64 Node sidecar.
+    # Hosted Apple Silicon runners are capacity-constrained: jobs requesting
+    # `macos-15` sat queued for 15 minutes and were cancelled before allocation
+    # ("The job was not acquired by Runner of type hosted"). Building on Intel
+    # avoids that queue while still producing an ad-hoc signed arm64 bundle;
+    # the verify step checks every Mach-O with lipo and codesign.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, sdk]
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     permissions:
       contents: write
@@ -127,14 +122,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Setup Rust
+      - name: Setup Rust (arm64 target)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
 
       # The sidecar Node runtime, for the arm64 target triple Tauri expects.
       # Without this the
       # shell has no runtime to spawn and the app starts to an error page.
       - name: Vendor the Node sidecar (arm64)
-        run: npm run vendor:node
+        run: node scripts/vendor-node.mjs --target node-aarch64-apple-darwin
 
       # BEFORE typecheck, and this ordering is the fix: `mcp/src` imports
       # `@antidetect/sdk`, whose
@@ -189,16 +186,24 @@ jobs:
       # exactly that
       # bundle, which the packaging step below places into the portable layout.
       - name: Build the app bundle
-        run: npx tauri build --bundles app
+        run: npx tauri build --target aarch64-apple-darwin --bundles app
 
       - name: Test Tauri Rust shell
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Verify the bundle is pristine and correctly signed
         run: |
-          APP=$(find src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)
+          APP=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)
           if [ -z "$APP" ]; then echo "::error::no .app was produced"; exit 1; fi
           echo "bundle: $APP"
+          for bin in "$APP/Contents/MacOS/"*; do
+            [ -f "$bin" ] || continue
+            ARCHS=$(lipo -archs "$bin" 2>&1 || true)
+            case "$ARCHS" in
+              *arm64*) printf '%s -> %s\n' "$(basename "$bin")" "$ARCHS" ;;
+              *) echo "::error::$(basename "$bin") is not arm64: $ARCHS"; exit 1 ;;
+            esac
+          done
           # Ad-hoc signed by the build (bundle.macOS.signingIdentity = "-"). A
           # broken signature
           # here means the app cannot launch on Apple Silicon at all, so it is
@@ -206,7 +211,7 @@ jobs:
           codesign --verify --deep --strict "$APP" && echo "signature verifies"
 
       - name: Package the portable layout
-        run: node scripts/package-macos-portable.mjs --app src-tauri/target/release/bundle/macos
+        run: node scripts/package-macos-portable.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos
 
       - name: Upload the macOS artefact
         uses: actions/upload-artifact@v4
@@ -246,8 +251,9 @@ jobs:
     # for `release-macos` lets the artifact be downloaded and attached to the
     # same release; `always()` keeps a failed macOS build from withholding the
     # Windows updater (the download step tolerates its absence). The macOS job
-    # was cancelled before execution while it targeted the retired `macos-14`
-    # runner; the label now names the supported Apple Silicon image.
+    # now runs on `macos-15-intel` and cross-compiles the arm64 bundle because
+    # hosted Apple Silicon runners are capacity-constrained; the artifact is
+    # verified as arm64 before upload.
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.sdk.result == 'success'
     needs: [test, sdk, release-macos]
     concurrency:
