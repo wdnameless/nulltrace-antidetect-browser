@@ -239,6 +239,59 @@ jobs:
             dist-release/
           if-no-files-found: warn
 
+  build-app-cross:
+    name: Build the macOS app bundle cross (macos-15-intel -> arm64)
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust (arm64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Vendor the Node sidecar (arm64)
+        run: node scripts/vendor-node.mjs --target node-aarch64-apple-darwin
+
+      - name: Build backend and renderer
+        run: npm run build && npm run copy:prod-deps
+
+      - name: Build the arm64 app bundle
+        run: npx tauri build --target aarch64-apple-darwin --bundles app
+
+      - name: Inspect the cross-built bundle
+        run: |
+          APP=src-tauri/target/aarch64-apple-darwin/release/bundle/macos/NullTrace.app
+          if [ ! -d "$APP" ]; then echo "::error::no arm64 .app produced"; exit 1; fi
+          echo "bundle: $APP"
+          for bin in "$APP/Contents/MacOS/"*; do
+            [ -f "$bin" ] || continue
+            printf '%s -> ' "$(basename "$bin")"; lipo -archs "$bin" 2>&1 || echo "(not a Mach-O)"
+          done
+          codesign --verify --deep --strict "$APP" && echo "SIGNATURE OK"
+          ls -la "$APP/Contents/MacOS/" | head -20
+          du -sh "$APP"
+
+      - name: Package the portable layout
+        run: node scripts/package-macos-portable.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos
+
+      - name: Upload cross-built portable artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-app-bundle-cross
+          path: |
+            dist-release/*macos-arm64*
+          if-no-files-found: error
+
   release-dry-run:
     name: Release rehearsal (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
