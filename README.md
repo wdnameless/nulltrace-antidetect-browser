@@ -73,11 +73,11 @@ NullTrace поддерживает запуск без инсталлятора 
 
 - **Windows**: единый портативный исполняемый файл `.exe` (`NullTrace-<version>-portable-win-x64.exe`). Запускается без прав администратора, хранит секреты через Windows DPAPI (`CurrentUser`, `src-tauri/src/secrets.rs`).
 - **Linux**: портативный пакет `.AppImage` (`NullTrace-<version>-portable-linux-x64.AppImage`).
-- **macOS**: образ диска `.dmg` (`NullTrace-<version>-portable-mac-arm64.dmg`) под архитектуру Apple Silicon (arm64).
+- **macOS**: портативный архив `.zip` (`NullTrace-<version>-macos-arm64.zip`) под архитектуру Apple Silicon (arm64); внутри папка с `NullTrace.app`, `data/` и `README-FIRST.txt` (подробнее ниже).
 
 ### Ограничения macOS / macOS Limitations
 
-1. **Не является single-file**: на macOS дистрибутив поставляется в виде `.dmg`, содержащего `.app`-бандл приложения. В силу архитектуры macOS и правил формирования Application Bundle, поставка в виде единого бинарного файла невозможна.
+1. **Не является single-file**: на macOS дистрибутив поставляется в виде `.zip`, содержащего `.app`-бандл приложения. В силу архитектуры macOS и правил формирования Application Bundle, поставка в виде единого бинарного файла невозможна.
 2. **Подпись ad-hoc, без Developer ID и нотаризации**: у проекта нет платного Apple Developer account, поэтому сборка не подписана сертификатом разработчика. Однако на Apple Silicon любой arm64-код обязан иметь подпись — иначе его откажется загружать ядро системы, независимо от Gatekeeper. Поэтому сборка автоматически подписывается **ad-hoc** (`codesign -s -`, бесплатно, без сертификата): это удовлетворяет загрузчик, но не Gatekeeper.
 3. **Карантин Gatekeeper**: при первом запуске macOS заблокирует запуск, потому что подпись ad-hoc не выдаёт Developer ID. Чтобы запустить приложение, необходимо один раз снять атрибут карантина в терминале:
    ```bash
@@ -131,7 +131,7 @@ Electron удалён из проекта: каталога `electron/`, зав�
 ### Ограничения платформ, верификация и подпись (macOS Gatekeeper / Quarantine)
 
 - **Windows — основная собранная и верифицированная платформа**: под Windows реализован и протестирован полный цикл запуска, WebView2, Rust DPAPI (`src-tauri/src/secrets.rs`), системный трей, updater и управление жизненным циклом бекенда.
-- **macOS (Apple Silicon) — собранная и проверенная**: артефакт `NullTrace-<версия>-macos-arm64.zip` публикуется CI на раннере `macos-14`; ядро браузера работает там **нативно под arm64** (`lipo -archs: arm64`), `navigator.webdriver === false` под CDP, флаги `--fingerprint` проверены измерением — подробности в [`docs/KERNEL.md`](docs/KERNEL.md). Известные ограничения перечислены ниже.
+- **macOS (Apple Silicon) — собранная и проверенная**: артефакт `NullTrace-<версия>-macos-arm64.zip` публикуется CI на раннере `macos-15` (Apple Silicon, arm64); ядро браузера работает там **нативно под arm64** (`lipo -archs: arm64`), `navigator.webdriver === false` под CDP, флаги `--fingerprint` проверены измерением — подробности в [`docs/KERNEL.md`](docs/KERNEL.md). Известные ограничения перечислены ниже.
 - **Linux — только конфигурация (configuration only)**: конфигурационные файлы подготовлены (`src-tauri/tauri.conf.json`), но **готовые артефакты не публикуются** и на этой платформе не верифицировались.
 - **Защита экрана и Win32-ограничения**: защита от захвата экрана и скриншотов (`set_content_protected`) реализована кроссплатформенно. Однако автоблокировка по таймауту бездействия (measured-idle) и блокировка окна при блокировке сессии ОС (session-lock) в этой версии реализованы **только под Windows** (через Win32 API `GetLastInputInfo`, `WM_POWERBROADCAST` и `WTSRegisterSessionNotification`). На macOS и Linux эти функции пока не поддерживаются.
 - **Ядро Chromium не бандлится в дистрибутив**: браузерное ядро (fingerprint-chromium, ~425 МБ) не запекается в инсталлятор, иначе артефакт вырос бы с 48 МБ примерно до 470 МБ. Оно ставится один раз из интерфейса (**Settings → Browser Kernel**), с прогрессом и проверкой SHA-256; для оффлайн-развёртывания предусмотрен `npm run ensure-kernel`. Пока ядра нет, запуск профиля невозможен и приложение сообщает об этом явно.

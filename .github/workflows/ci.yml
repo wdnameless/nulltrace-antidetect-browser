@@ -98,12 +98,12 @@ jobs:
     # path exactly as it was — which is what its own tests assert — and gives
     # macOS its own.
     #
-    # `macos-14` is Apple Silicon (M1) — confirmed by the runner's banner, which
-    # reports
-    # "Image: macos-14-arm64" for this label. The macOS SDK exists only on
-    # macOS, so this is the
-    # only way to produce the artefact at all; Windows cannot cross-compile to
-    # it.
+    # `macos-15` is Apple Silicon (M1, arm64), confirmed by the runner's banner
+    # ("Image: macos-15-arm64"). GitHub retired `macos-14` on 2 Nov 2026; jobs
+    # requesting it are cancelled before allocation with
+    # "The configuration 'macos-14-arm64-us-default' is not supported".
+    # The macOS SDK exists only on macOS, so this is the only way to produce
+    # the artefact at all; Windows cannot cross-compile to it.
     #
     # Measured before this job was written (run 35494974446): the pinned kernel
     # image is native
@@ -112,7 +112,8 @@ jobs:
     # rather than a speculative one.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, sdk]
-    runs-on: macos-14
+    runs-on: macos-15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -230,7 +231,7 @@ jobs:
     # (R10).
     # Note that macOS ad-hoc signing is configured though unsigned here.
     #
-    # Matrix entries for ubuntu-latest and macos-14 remain commented out below:
+    # Matrix entries for ubuntu-latest and macos-15 remain commented out below:
     # upstream
     # platform kernel downloads and host test harnesses are not available in CI,
     # and shipping
@@ -239,25 +240,16 @@ jobs:
     # matrix:
     #   - os: ubuntu-latest
     #     platform: linux
-    #   - os: macos-14
+    #   - os: macos-15
     #     platform: mac
-    if: startsWith(github.ref, 'refs/tags/v')
-    # `release-macos` is NOT a prerequisite. Both jobs publish to the same tag
-    # via `action-gh-release`, and that used to race (v0.6.31: the macOS job
-    # created the release first, the Windows job was told "not yet discoverable
-    # by tag", created its OWN release object, and the tag ended up resolving to
-    # the empty one — assets 404'd while `gh release view` reported none).
-    #
-    # Ordering fixed the race but made the Windows artefact hostage to the
-    # macOS runner: on v0.6.91 GitHub never allocated a macos-14 runner
-    # (`runner_name: ""`, zero steps, `cancelled`), so this job was skipped and
-    # the tag shipped with no release at all. A missing optional artefact must
-    # not withhold the updater that every Windows install depends on.
-    #
-    # The race cannot return: the macOS job only uploads a workflow artefact
-    # (`actions/upload-artifact`), it never touches the release. This job is the
-    # sole publisher to the tag, so there is nothing to race with.
-    needs: [test, sdk]
+    # Both jobs publish to the same release through one publisher here. Waiting
+    # for `release-macos` lets the artifact be downloaded and attached to the
+    # same release; `always()` keeps a failed macOS build from withholding the
+    # Windows updater (the download step tolerates its absence). The macOS job
+    # was cancelled before execution while it targeted the retired `macos-14`
+    # runner; the label now names the supported Apple Silicon image.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.sdk.result == 'success'
+    needs: [test, sdk, release-macos]
     concurrency:
       group: release-${{ github.ref }}
       cancel-in-progress: false

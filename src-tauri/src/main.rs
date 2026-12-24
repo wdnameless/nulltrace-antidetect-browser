@@ -553,6 +553,10 @@ fn resolve_node_path(app: &AppHandle) -> Option<PathBuf> {
         }
         #[cfg(target_os = "macos")]
         {
+            // vendor:node installs the arm64 runtime under the Tauri target-triple
+            // name; the previous candidate was x86_64-only, so an arm64 bundle
+            // could miss its sidecar when externalBin was laid out under binaries/.
+            candidates.push(resource_dir.join("binaries").join("node-aarch64-apple-darwin"));
             candidates.push(resource_dir.join("binaries").join("node-x86_64-apple-darwin"));
             candidates.push(resource_dir.join("node"));
         }
