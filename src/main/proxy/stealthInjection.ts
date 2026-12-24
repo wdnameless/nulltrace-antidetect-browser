@@ -51,7 +51,7 @@ export interface StealthOptions {
    * When the launcher runs a stock binary the kernel covers nothing and this stays falsy, which
    * is why the JavaScript path is retained rather than deleted.
    */
-  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean; rects?: boolean };
+  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean; rects?: boolean; audio?: boolean };
   webgpu?: {
     vendor?: string;
     architecture?: string;
@@ -411,6 +411,7 @@ export function buildStealthScript(opts: StealthOptions): string {
     engineCoversClientHints: opts.engineCovers?.clientHints ?? false,
     engineCoversWebgl: opts.engineCovers?.webgl ?? false,
     engineCoversRects: opts.engineCovers?.rects ?? false,
+    engineCoversAudio: opts.engineCovers?.audio ?? false,
     audioNoise: opts.audioNoise ?? true,
     rectsNoise: opts.rectsNoise ?? true,
     webglNoise: opts.webglNoise ?? true,
@@ -449,29 +450,43 @@ export function buildStealthScript(opts: StealthOptions): string {
   // 'prototype', 'arguments' or 'caller'. Wrapping a normal function expression with
   // defineProperty cannot remove those non-configurable own properties, so expose a
   // concise-method wrapper instead and register the wrapper itself.
+  //
+  // The wrapper is a callable Proxy. V8's own Function.prototype.toString reports a
+  // Proxy as '[native code]' in EVERY realm, including a fresh iframe where our patched
+  // toString is not installed. A plain function leaks its source through that iframe's
+  // unmodified native toString, which is how CreepJS detected 205 fake functions.
   function makeNative(fn, name, length) {
     if (typeof fn !== 'function') return fn;
-    const key = typeof name === 'string' ? name : '';
-    const wrapped = {
-      [key](...args) {
-        return fn.apply(this, args);
+    const target = () => {};
+    const wrapped = new Proxy(target, {
+      apply(_target, thisArg, args) {
+        return fn.apply(thisArg, args);
       },
-    }[key];
+      setPrototypeOf(_target, proto) {
+        // Reject a direct cyclic prototype graph the way an ordinary function does.
+        // Walking starts at proto, so an outer Proxy wrapping this hook keeps native
+        // behavior (cycle -> RangeError later) rather than turning it into TypeError.
+        let current = proto;
+        while (current) {
+          if (current === wrapped) return false;
+          try { current = Object.getPrototypeOf(current); } catch (e) { return false; }
+        }
+        return Reflect.setPrototypeOf(_target, proto);
+      },
+    });
     nativeFunctions.add(wrapped);
     if (typeof name === 'string') customNames.set(wrapped, name);
-    if (typeof name === 'string') {
-      try {
-        Object.defineProperty(wrapped, 'name', {
-          value: name,
-          configurable: true,
-          writable: false,
-          enumerable: false,
-        });
-      } catch (e) {}
-    }
+    try {
+      Object.defineProperty(target, 'name', {
+        value: typeof name === 'string' ? name : '',
+        configurable: true,
+        writable: false,
+        enumerable: false,
+      });
+    } catch (e) {}
     if (typeof length === 'number') {
       try {
-        Object.defineProperty(wrapped, 'length', {
+        Object.defineProperty(target, 'length', {
           value: length,
           configurable: true,
           writable: false,
@@ -483,35 +498,48 @@ export function buildStealthScript(opts: StealthOptions): string {
   }
 
   // Synthetic sensor constructors must remain constructible, but still must not leak the
-  // ordinary-function own 'arguments'/'caller' properties. A strict wrapper keeps only
-  // 'length', 'name' and the constructor's 'prototype' - the shape a native constructor has.
+  // ordinary-function own 'arguments'/'caller' properties. A strict function target keeps
+  // only 'length', 'name' and 'prototype' - the shape a native constructor has.
   function makeNativeConstructor(fn, name, length) {
     if (typeof fn !== 'function') return fn;
-    const wrapped = function () {
+    const target = function () {
       'use strict';
-      const args = Array.prototype.slice.call(arguments);
-      if (!new.target) return fn.apply(this, args);
-      return Reflect.construct(fn, args, new.target);
     };
     try {
-      wrapped.prototype = fn.prototype;
+      target.prototype = fn.prototype;
+    } catch (e) {}
+    const wrapped = new Proxy(target, {
+      apply(_target, thisArg, args) {
+        return fn.apply(thisArg, args);
+      },
+      construct(_target, args, newTarget) {
+        return Reflect.construct(fn, args, newTarget);
+      },
+      setPrototypeOf(_target, proto) {
+        let current = proto;
+        while (current) {
+          if (current === wrapped) return false;
+          try { current = Object.getPrototypeOf(current); } catch (e) { return false; }
+        }
+        return Reflect.setPrototypeOf(_target, proto);
+      },
+    });
+    try {
       if (fn.prototype && typeof fn.prototype === 'object') fn.prototype.constructor = wrapped;
     } catch (e) {}
     nativeFunctions.add(wrapped);
     if (typeof name === 'string') customNames.set(wrapped, name);
-    if (typeof name === 'string') {
-      try {
-        Object.defineProperty(wrapped, 'name', {
-          value: name,
-          configurable: true,
-          writable: false,
-          enumerable: false,
-        });
-      } catch (e) {}
-    }
+    try {
+      Object.defineProperty(target, 'name', {
+        value: typeof name === 'string' ? name : '',
+        configurable: true,
+        writable: false,
+        enumerable: false,
+      });
+    } catch (e) {}
     if (typeof length === 'number') {
       try {
-        Object.defineProperty(wrapped, 'length', {
+        Object.defineProperty(target, 'length', {
           value: length,
           configurable: true,
           writable: false,
@@ -522,20 +550,62 @@ export function buildStealthScript(opts: StealthOptions): string {
     return wrapped;
   }
 
+  // The patched toString is itself a callable Proxy so a fresh realm's native
+  // Function.prototype.toString also reports it as native code. Its apply trap still gives
+  // the current realm the named '[native code]' spelling scanners expect.
+  // A native Function.prototype.toString error has its top frame named
+  // "Function.toString". With a Proxy receiver V8 names the thrower "Object.toString",
+  // so route only that native error shape through a function named Function.
+  const functionToStringThrower = (function () {
+    const holder = function Function() {};
+    holder.toString = function toString() {
+      throw new TypeError("Function.prototype.toString requires that 'this' be a Function");
+    };
+    return holder;
+  })();
+
+  const toStringTarget = () => {};
+  try {
+    Object.defineProperty(toStringTarget, 'name', {
+      value: 'toString',
+      configurable: true,
+      writable: false,
+      enumerable: false,
+    });
+  } catch (e) {}
   let customToString;
-  customToString = makeNative(function toString() {
-    if (this === customToString) {
-      return 'function toString() { [native code] }';
-    }
-    if (typeof this !== 'function') {
-      return origToString.call(this);
-    }
-    if (nativeFunctions.has(this)) {
-      const name = customNames.get(this) || this.name || '';
-      return 'function ' + name + '() { [native code] }';
-    }
-    return origToString.call(this);
-  }, 'toString', 0);
+  customToString = new Proxy(toStringTarget, {
+    apply: function toString(_target, thisArg, args) {
+      if (thisArg === customToString) {
+        return 'function toString() { [native code] }';
+      }
+      if (typeof thisArg !== 'function') {
+        let directProto = null;
+        try {
+          directProto = thisArg !== null && thisArg !== undefined ? Object.getPrototypeOf(thisArg) : null;
+        } catch (e) {}
+        if (directProto && nativeFunctions.has(directProto)) {
+          return functionToStringThrower.toString();
+        }
+        return origToString.apply(thisArg, args);
+      }
+      if (nativeFunctions.has(thisArg)) {
+        const name = customNames.get(thisArg) || thisArg.name || '';
+        return 'function ' + name + '() { [native code] }';
+      }
+      return origToString.apply(thisArg, args);
+    },
+    setPrototypeOf(_target, proto) {
+      let current = proto;
+      while (current) {
+        if (current === customToString) return false;
+        try { current = Object.getPrototypeOf(current); } catch (e) { return false; }
+      }
+      return Reflect.setPrototypeOf(_target, proto);
+    },
+  });
+  nativeFunctions.add(customToString);
+  customNames.set(customToString, 'toString');
 
   try {
     Object.defineProperty(Function.prototype, 'toString', {
@@ -546,12 +616,55 @@ export function buildStealthScript(opts: StealthOptions): string {
     });
   } catch (e) {}
 
+  function findAccessorGetter(target, prop) {
+    let current = target;
+    while (current) {
+      let desc;
+      try {
+        desc = Object.getOwnPropertyDescriptor(current, prop);
+      } catch (e) {
+        return null;
+      }
+      if (desc) return typeof desc.get === 'function' ? desc.get : null;
+      try {
+        current = Object.getPrototypeOf(current);
+      } catch (e) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function getReceiverCtor(target) {
+    if (!target || typeof target !== 'object') return null;
+    if (typeof window !== 'undefined' && target === window) return null;
+    if (typeof globalThis !== 'undefined' && target === globalThis) return null;
+    try {
+      const ctor = target.constructor;
+      if (typeof ctor === 'function' && ctor !== Object && ctor.prototype) return ctor;
+    } catch (e) {}
+    return null;
+  }
+
+  function assertReceiver(receiver, ctor) {
+    if (receiver === null || receiver === undefined || !(receiver instanceof ctor)) {
+      throw new TypeError('Illegal invocation');
+    }
+  }
+
   function hookMethod(target, prop, fn) {
     if (!target) return;
     try {
       const orig = target[prop];
       const origLength = (orig && typeof orig.length === 'number') ? orig.length : 0;
-      const wrapped = makeNative(fn, prop, origLength);
+      const ctor = getReceiverCtor(target);
+      const handler = ctor
+        ? function (...args) {
+            assertReceiver(this, ctor);
+            return fn.apply(this, args);
+          }
+        : fn;
+      const wrapped = makeNative(handler, prop, origLength);
       Object.defineProperty(target, prop, {
         value: wrapped,
         writable: true,
@@ -561,10 +674,31 @@ export function buildStealthScript(opts: StealthOptions): string {
     } catch (e) {}
   }
 
+  function hookInstanceMethod(obj, prop, fn) {
+    if (!obj) return;
+    try {
+      const proto = Object.getPrototypeOf(obj);
+      const target = proto && Object.prototype.hasOwnProperty.call(proto, prop) ? proto : obj;
+      hookMethod(target, prop, fn);
+    } catch (e) {}
+  }
+
   function hookGetter(target, prop, getter) {
     if (!target) return;
     try {
-      const wrapped = makeNative(getter, 'get ' + prop, 0);
+      const nativeBrandCheck = findAccessorGetter(target, prop);
+      const ctor = nativeBrandCheck ? null : getReceiverCtor(target);
+      const handler = function () {
+        if (nativeBrandCheck) {
+          // Calling the original WebIDL getter performs the engine's exact brand check.
+          // A JS getter that returns a value for Navigator.prototype or {} is a tell.
+          nativeBrandCheck.call(this);
+        } else if (ctor) {
+          assertReceiver(this, ctor);
+        }
+        return getter.apply(this, arguments);
+      };
+      const wrapped = makeNative(handler, 'get ' + prop, 0);
       Object.defineProperty(target, prop, {
         get: wrapped,
         configurable: true,
@@ -997,7 +1131,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   // TODO(engine-parity): navigator.permissions.query
   if (typeof navigator !== 'undefined' && navigator.permissions && navigator.permissions.query) {
     const origQuery = navigator.permissions.query.bind(navigator.permissions);
-    hookMethod(navigator.permissions, 'query', function query(desc) {
+    hookInstanceMethod(navigator.permissions, 'query', function query(desc) {
       return origQuery(desc).then(function (status) {
         if (desc && desc.name === 'notifications' && status && status.state === 'denied') {
           try { hookGetter(status, 'state', function () { return 'prompt'; }); } catch (e) {}
@@ -1179,7 +1313,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   }
 
   // --- Audio Spoofing ---
-  if (CFG.audioNoise) {
+  if (CFG.audioNoise && !CFG.engineCoversAudio) {
     if (typeof AudioBuffer !== 'undefined') {
       // TODO(engine-parity): AudioBuffer.prototype.getChannelData
       const origGetChannelData = AudioBuffer.prototype.getChannelData;
@@ -1331,7 +1465,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   // TODO(engine-parity): speechSynthesis.getVoices
   if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
     const voices = CFG.voices || [];
-    hookMethod(window.speechSynthesis, 'getVoices', function getVoices() {
+    hookInstanceMethod(window.speechSynthesis, 'getVoices', function getVoices() {
       return voices.map(function(v) {
         const obj = {
           default: v.default,
@@ -1351,7 +1485,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   // TODO(engine-parity): navigator.mediaDevices.enumerateDevices
   if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
     const devices = CFG.mediaDevices || [];
-    hookMethod(navigator.mediaDevices, 'enumerateDevices', function enumerateDevices() {
+    hookInstanceMethod(navigator.mediaDevices, 'enumerateDevices', function enumerateDevices() {
       return Promise.resolve(devices.map(function(d) {
         const obj = {
           deviceId: d.deviceId,
@@ -1370,7 +1504,7 @@ export function buildStealthScript(opts: StealthOptions): string {
 
   // TODO(engine-parity): navigator.getBattery
   if (typeof navigator !== 'undefined') {
-    hookMethod(navigator, 'getBattery', function getBattery() {
+    hookInstanceMethod(navigator, 'getBattery', function getBattery() {
       const isMob = isMobile;
       const batteryManager = {
         charging: !isMob,
@@ -1397,7 +1531,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) {
     const webgpuCfg = CFG.webgpu;
     if (webgpuCfg && !webgpuCfg.disabled) {
-      hookMethod(navigator.gpu, 'requestAdapter', function requestAdapter(options) {
+      hookInstanceMethod(navigator.gpu, 'requestAdapter', function requestAdapter(options) {
         void options;
         const adapterInfo = {
           vendor: webgpuCfg.vendor || '',
@@ -1425,7 +1559,7 @@ export function buildStealthScript(opts: StealthOptions): string {
         return Promise.resolve(adapter);
       });
     } else {
-      hookMethod(navigator.gpu, 'requestAdapter', function requestAdapter() {
+      hookInstanceMethod(navigator.gpu, 'requestAdapter', function requestAdapter() {
         return Promise.resolve(undefined);
       });
     }
@@ -1690,6 +1824,8 @@ export function writeStealthExtension(
         run_at: 'document_start',
         world: 'MAIN',
         all_frames: true,
+        match_about_blank: true,
+        match_origin_as_fallback: true,
       },
     ],
   };

@@ -227,7 +227,7 @@ describe('hygiene: declarations must be consumed', () => {
       hardwareConcurrency: 8,
       deviceMemory: 4,
       seed: 2023,
-      engineCovers: { canvas: true, deviceMemory: true, clientHints: true },
+      engineCovers: { canvas: true, deviceMemory: true, clientHints: true, audio: true },
     });
 
     // Both must remain valid, runnable browser scripts.
@@ -240,6 +240,7 @@ describe('hygiene: declarations must be consumed', () => {
       expect(src).toMatch(/CFG\.engineCoversDeviceMemory/);
       expect(src).toMatch(/CFG\.engineCoversCanvas/);
       expect(src).toMatch(/CFG\.engineCoversClientHints/);
+      expect(src).toMatch(/CFG\.engineCoversAudio/);
     }
 
     // And the flags actually reach the payload with the requested values, so a launcher that
@@ -247,8 +248,10 @@ describe('hygiene: declarations must be consumed', () => {
     expect(legacy).toMatch(/"engineCoversCanvas":true/);
     expect(legacy).toMatch(/"engineCoversDeviceMemory":true/);
     expect(legacy).toMatch(/"engineCoversClientHints":true/);
+    expect(legacy).toMatch(/"engineCoversAudio":true/);
     expect(engineCovers).toMatch(/"engineCoversCanvas":false/);
     expect(engineCovers).toMatch(/"engineCoversDeviceMemory":false/);
     expect(engineCovers).toMatch(/"engineCoversClientHints":false/);
+    expect(engineCovers).toMatch(/"engineCoversAudio":false/);
   });
 });

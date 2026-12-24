@@ -163,7 +163,7 @@ export interface StealthConfig {
    * down on them instead of overwriting the engine on the main thread only. See
    * `StealthOptions.engineCovers` for the measurements that motivated it.
    */
-  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean; rects?: boolean };
+  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean; rects?: boolean; audio?: boolean };
 }
 
 export interface SshTunnelConfig {
@@ -2064,9 +2064,21 @@ export function resolveLaunchConfig(id: string): LaunchConfig {
     : undefined;
 
   if (!stealth) {
+    // The fingerprint family decides the operating system. Hard-coding windows here made a
+    // macOS family (e.g. Apple M2) launch with Windows UA/navigator.platform while the kernel
+    // still reported the Apple GPU — an internal contradiction an antifraud coherence check
+    // reads directly. Device presets above already set `stealth`; this path is desktop profiles.
+    const profilePlatform = fingerprint?.platform;
+    const logicalPlatform: StealthConfig['logicalPlatform'] =
+      profilePlatform === 'macos' ||
+      profilePlatform === 'linux' ||
+      profilePlatform === 'android' ||
+      profilePlatform === 'ios'
+        ? profilePlatform
+        : 'windows';
     stealth = {
-      mobile: false,
-      logicalPlatform: 'windows',
+      mobile: logicalPlatform === 'android' || logicalPlatform === 'ios',
+      logicalPlatform,
       platformVersion: hwVector.platformVersion,
       hardwareConcurrency:
         typeof fingerprint?.hardwareConcurrency === 'number'

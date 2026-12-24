@@ -269,7 +269,7 @@ export async function buildChromiumArgs(
   // read of `cfg` in this long function ambiguous about which shape it sees.
   const stealthCfg =
     cfg.stealth && cfg.fingerprint && cfg.fingerprint.seed > 0
-      ? { ...cfg.stealth, engineCovers: { canvas: true, deviceMemory: true, clientHints: true, webgl: true, rects: true } }
+      ? { ...cfg.stealth, engineCovers: { canvas: true, deviceMemory: true, clientHints: true, webgl: true, rects: true, audio: true } }
       : cfg.stealth;
   const args: string[] = [
     `--user-data-dir=${cfg.userDataDir}`,

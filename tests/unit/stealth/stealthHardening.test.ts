@@ -427,6 +427,54 @@ describe('Stealth Hardening & Noise Integration (Slice A)', () => {
       expect(res.platformGetter.source).toBe('function get platform() { [native code] }');
     });
 
+    it('reports hooked functions as native code from an unmodified fresh realm toString', () => {
+      const { context } = createMockBrowserContext({
+        mobile: false,
+        logicalPlatform: 'windows',
+      });
+      const freshContext = vm.createContext({});
+      const freshToString = vm.runInContext('Function.prototype.toString', freshContext);
+      const mainToString = vm.runInContext('Function.prototype.toString', context);
+      const method = vm.runInContext('CanvasRenderingContext2D.prototype.getImageData', context);
+      const getter = vm.runInContext(
+        `Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get`,
+        context
+      );
+
+      for (const fn of [method, getter, mainToString]) {
+        const source = freshToString.call(fn);
+        expect(source).toContain('[native code]');
+        expect(source).not.toContain('return fn.apply');
+        expect(source).not.toContain('fn.apply(thisArg');
+      }
+    });
+
+    it('rejects invalid receivers on hooked WebIDL getters like the native getter', () => {
+      const { context } = createMockBrowserContext({
+        mobile: false,
+        logicalPlatform: 'windows',
+      });
+      const res = vm.runInContext(
+        `(() => {
+          const getter = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get;
+          const probe = (receiver) => {
+            try { return { value: getter.call(receiver) }; }
+            catch (e) { return { error: e && e.name }; }
+          };
+          return {
+            plain: probe({}),
+            proto: probe(Navigator.prototype),
+            live: probe(navigator),
+          };
+        })()`,
+        context
+      );
+
+      expect(res.plain.error).toBe('TypeError');
+      expect(res.proto.error).toBe('TypeError');
+      expect(res.live.value).toBe('Win32');
+    });
+
     it('keeps synthetic sensor constructors constructible without ordinary-function own properties', () => {
       const { context } = createMockBrowserContext({
         mobile: true,
@@ -619,6 +667,34 @@ describe('Stealth Hardening & Noise Integration (Slice A)', () => {
         expect(Math.abs(res1.freqData[i] - -50.0)).toBeLessThanOrEqual(0.00010001);
       }
     });
+
+    it('stands down audio hooks when the kernel covers audio', () => {
+      const { context } = createMockBrowserContext({
+        mobile: false,
+        logicalPlatform: 'windows',
+        seed: 555,
+        audioNoise: true,
+        engineCovers: { audio: true },
+      });
+
+      const res = vm.runInContext(
+        `(() => {
+          const buf = new AudioBuffer();
+          const channel0 = Array.from(buf.getChannelData(0));
+          const copyDest = new Float32Array(50);
+          buf.copyFromChannel(copyDest, 1);
+          const analyser = new AnalyserNode();
+          const freqData = new Float32Array(50);
+          analyser.getFloatFrequencyData(freqData);
+          return { channel0, copyDest: Array.from(copyDest), freqData: Array.from(freqData) };
+        })()`,
+        context
+      );
+
+      expect(res.channel0.every((v: number) => v === 0.5)).toBe(true);
+      expect(res.copyDest.every((v: number) => v === 0.5)).toBe(true);
+      expect(res.freqData.every((v: number) => v === -50.0)).toBe(true);
+    });
   });
 
   describe('DOMRect & ClientRects Noise', () => {
@@ -721,6 +797,38 @@ describe('Stealth Hardening & Noise Integration (Slice A)', () => {
   });
 
   describe('Peripherals, Voices & Battery Coherence', () => {
+    it('hooks navigator WebIDL methods on the prototype, not as own enumerable properties', async () => {
+      class MockNavigator {
+        getBattery() {
+          return Promise.resolve({ charging: false, level: 0.1 });
+        }
+      }
+      const instance = new MockNavigator();
+      const context = vm.createContext({ Navigator: MockNavigator, navigator: instance });
+      vm.runInContext(
+        buildStealthScript({ mobile: false, logicalPlatform: 'windows', seed: 42 }),
+        context
+      );
+
+      const res = await vm.runInContext(
+        `(async () => {
+          const battery = await navigator.getBattery();
+          return {
+            own: Object.getOwnPropertyNames(navigator),
+            protoHooked: Object.getOwnPropertyDescriptor(Navigator.prototype, 'getBattery').value !== undefined,
+            charging: battery.charging,
+            level: battery.level,
+          };
+        })()`,
+        context
+      );
+
+      expect(res.own).toEqual([]);
+      expect(res.protoHooked).toBe(true);
+      expect(res.charging).toBe(true);
+      expect(res.level).toBe(1);
+    });
+
     it('returns realistic Windows voice pool matching profile locale', () => {
       const { context: ctxUs } = createMockBrowserContext({
         mobile: false,

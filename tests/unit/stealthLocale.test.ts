@@ -15,7 +15,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { initDb, closeDb, getDb } from '../../src/main/db';
-import { createProfile, resolveLaunchConfig } from '../../src/main/profiles/profileManager';
+import { createProfile, deleteProfile, resolveLaunchConfig } from '../../src/main/profiles/profileManager';
 import { stealthLocaleChanged } from '../../src/main/launcher/chromium';
 
 describe('the chosen browser language reaches the stealth layer', () => {
@@ -78,6 +78,20 @@ describe('the chosen browser language reaches the stealth layer', () => {
 
     expect(cfg.stealth?.locale, 'Auto must still resolve to a real locale').toBeTruthy();
     expect(cfg.stealth?.locale).not.toBe('');
+  });
+
+  it('takes the stealth platform from the selected fingerprint family', () => {
+    // Seed 424242 selects the mac-m2-mba-2022 family. Hard-coding windows here produced a
+    // Windows UA and Win32 navigator alongside the kernel's Apple GPU — a coherence tell.
+    const id = createProfile({ name: 'Family Platform', fingerprint_seed: 424242 });
+    try {
+      const cfg = resolveLaunchConfig(id);
+      expect(cfg.fingerprint?.platform).toBe('macos');
+      expect(cfg.stealth?.logicalPlatform).toBe('macos');
+      expect(cfg.stealth?.mobile).toBe(false);
+    } finally {
+      deleteProfile(id);
+    }
   });
 });
 

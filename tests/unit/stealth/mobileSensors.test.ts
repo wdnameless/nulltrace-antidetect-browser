@@ -197,9 +197,21 @@ describe('Mobile Sensors (Defect A3)', () => {
       expect(sensorCfg).not.toBeNull();
 
       const { sandbox } = createSensorSandbox(opts);
-      const screenProto = (sandbox.Screen as { prototype: { orientation: { type: string; angle: number } } }).prototype;
-      expect(screenProto.orientation.type).toBe(sensorCfg!.orientation.type);
-      expect(screenProto.orientation.angle).toBe(sensorCfg!.orientation.angle);
+      const ScreenCtor = sandbox.Screen as {
+        new (): { orientation: { type: string; angle: number } };
+        prototype: { orientation: { type: string; angle: number } };
+      };
+      const screen = new ScreenCtor();
+      expect(screen.orientation.type).toBe(sensorCfg!.orientation.type);
+      expect(screen.orientation.angle).toBe(sensorCfg!.orientation.angle);
+
+      let protoError: string | null = null;
+      try {
+        void ScreenCtor.prototype.orientation;
+      } catch (err) {
+        protoError = (err as Error).name;
+      }
+      expect(protoError).toBe('TypeError');
     });
   });
 });

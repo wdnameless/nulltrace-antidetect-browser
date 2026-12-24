@@ -110,6 +110,8 @@ describe('Fury config builder', () => {
     ]) {
       expect(read(key), key).not.toBeUndefined();
     }
+    expect(Array.isArray(config.fontsHidden)).toBe(true);
+    expect((config.fontsHidden as string[]).length).toBeGreaterThan(0);
     expect(read('locale.timezone')).toBe('America/New_York');
     expect(read('navigator.hardwareConcurrency')).toBe(8);
     expect(read('navigator.deviceMemory')).toBe(8);

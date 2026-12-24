@@ -14,6 +14,8 @@ import { spawn, type ChildProcess } from 'child_process';
 import type { LaunchConfig } from '../profiles/profileManager';
 import { EXTENDED_FINGERPRINT_CATALOG } from '../fingerprints/catalog';
 import { deriveHardwareVector } from '../fingerprints/derivation';
+import { resolveFontConfig } from '../fingerprints/fonts';
+import type { LogicalPlatform } from '../proxy/stealthInjection';
 
 const CHROME_MAJOR = 159;
 const CHROME_FULL_VERSION = '159.0.0.0';
@@ -66,8 +68,18 @@ export function buildFuryCoreConfig(
 ): Record<string, unknown> {
   const hw = deriveHardwareVector(cfg.fingerprintSeed || cfg.fingerprint?.seed || 1, EXTENDED_FINGERPRINT_CATALOG);
   const logical = (cfg.stealth?.logicalPlatform || cfg.fingerprint?.platform || 'windows').toLowerCase();
-  const isMac = logical === 'macos' || logical === 'ios';
-  const isLinux = logical === 'linux';
+  const logicalPlatform: LogicalPlatform =
+    logical === 'macos' || logical === 'linux' || logical === 'android' || logical === 'ios'
+      ? logical
+      : 'windows';
+  const isMac = logicalPlatform === 'macos' || logicalPlatform === 'ios';
+  const isLinux = logicalPlatform === 'linux';
+  const fontCfg = resolveFontConfig({
+    mobile: cfg.stealth?.mobile ?? (logicalPlatform === 'android' || logicalPlatform === 'ios'),
+    logicalPlatform,
+    seed: cfg.fingerprintSeed || cfg.fingerprint?.seed,
+    fontList: cfg.stealth?.fontList,
+  });
   const platformName = isLinux ? 'Linux' : isMac ? 'macOS' : 'Windows';
   const navigatorPlatform = isLinux ? 'Linux x86_64' : isMac ? 'MacIntel' : 'Win32';
   const chPlatform = isLinux ? 'Linux' : isMac ? 'macOS' : 'Windows';
@@ -156,8 +168,13 @@ export function buildFuryCoreConfig(
       noWebgpuAdapter: true,
     },
     audio: { sampleRate: 48000, baseLatency: 0.01, outputLatency: 0.02 },
-    fonts: cfg.stealth?.fontList?.length ? cfg.stealth.fontList : hw.fontInventory ?? [],
-    fontsHidden: [],
+    // Fury treats a PRESENT `fontsHidden` as a blocklist that wins over `fonts`.
+    // Passing [] disabled the allowlist and leaked the host's entire font set into
+    // canvas enumeration; passing the resolved wrong-OS list keeps the host's real
+    // platform fonts (e.g. full Windows set on a Windows host) while removing fonts
+    // a claimed platform cannot have.
+    fonts: fontCfg.inventory,
+    fontsHidden: fontCfg.hiddenHostFonts,
     netinfo: { downlink: 10, effectiveType: '4g', rtt: 50, saveData: false },
     locale: { timezone, locale },
     noise: {
