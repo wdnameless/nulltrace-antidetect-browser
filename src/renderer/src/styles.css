@@ -250,6 +250,12 @@
   --warn: #b45309;
   --warn-bg: rgba(180, 83, 9, 0.12);
 
+  /* Agent live-browser aura: semantic state, same hue family on both themes. */
+  --agent-aura-cyan: #0891b2;
+  --agent-aura-blue: #2563eb;
+  --agent-aura-violet: #7c3aed;
+  --agent-aura-sky: #0284c7;
+
   /* Elevation: shadows are much subtler on a light surface, or they look like smudges. */
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.06);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.1);

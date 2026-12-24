@@ -1,5 +1,5 @@
 # Changelog
-## [0.6.92] - 2026-12-24
+## [0.6.93] - 2026-12-24
 
 ### Added — Fury and Camoucat cores, update tracking, notification bell, agent aura
 

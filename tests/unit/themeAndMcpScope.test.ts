@@ -95,11 +95,17 @@ describe('light theme', () => {
     // named rather than pattern-matched, so it cannot widen by accident, and every other
     // token — accent, surfaces, text, borders — is still required to be greyscale here AND in
     // `noirTokens.test.ts`, which checks the dark theme by name.
-    const statusHueTokens = new Set(['--ok', '--ok-bg', '--warn', '--warn-bg', '--danger', '--danger-bg']);
+    const statusHueTokens: Record<string, true> = {
+      '--ok': true, '--ok-bg': true, '--warn': true, '--warn-bg': true,
+      '--danger': true, '--danger-bg': true,
+      // Agent-control aura is a semantic live state, rendered as a blue glow.
+      '--agent-aura-cyan': true, '--agent-aura-blue': true,
+      '--agent-aura-violet': true, '--agent-aura-sky': true,
+    };
     const offenders: string[] = [];
     for (const block of [dark, light]) {
       for (const m of block.matchAll(/(--[\w-]+)\s*:\s*(#[0-9a-fA-F]{3,6})/g)) {
-        if (statusHueTokens.has(m[1])) continue;
+        if (statusHueTokens[m[1]]) continue;
         const spread = chromaSpread(m[2]);
         if (spread !== null && spread > 12) offenders.push(`${m[1]}: ${m[2]}`);
       }
