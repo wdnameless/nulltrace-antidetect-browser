@@ -82,6 +82,12 @@
   --warn: #f59e0b;
   --warn-bg: rgba(245, 158, 11, 0.14);
 
+  /* Agent live-browser aura: semantic state, not chrome. */
+  --agent-aura-cyan: #22d3ee;
+  --agent-aura-blue: #3b82f6;
+  --agent-aura-violet: #a855f7;
+  --agent-aura-sky: #38bdf8;
+
   /* Elevation / shadows */
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.4);
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.5);
@@ -1721,6 +1727,75 @@ body.col-resizing * {
   background: var(--control-bg);
 }
 
+/* Agent-controlled profile: the blue "live browser" aura from Cloud Ops.
+   A moving multi-stop gradient carries the shimmer; the glow is inset so a
+   table row can show it without breaking the dense-table layout. */
+@keyframes agent-aura-sheen {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 240% 50%; }
+}
+
+@keyframes agent-live-pulse {
+  0%, 100% { opacity: 0.6; transform: scale(0.86); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
+.row-dense.agent-active {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--agent-aura-cyan) 12%, transparent) 0%,
+    color-mix(in srgb, var(--agent-aura-blue) 22%, transparent) 28%,
+    color-mix(in srgb, var(--agent-aura-violet) 14%, transparent) 52%,
+    color-mix(in srgb, var(--agent-aura-sky) 22%, transparent) 76%,
+    color-mix(in srgb, var(--agent-aura-cyan) 12%, transparent) 100%
+  );
+  background-size: 240% 100%;
+  animation: agent-aura-sheen 3.4s linear infinite;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--agent-aura-sky) 42%, transparent),
+    inset 0 0 24px color-mix(in srgb, var(--agent-aura-sky) 16%, transparent),
+    0 0 22px color-mix(in srgb, var(--agent-aura-blue) 24%, transparent);
+}
+
+.row-dense.agent-active:hover {
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--agent-aura-cyan) 18%, transparent) 0%,
+    color-mix(in srgb, var(--agent-aura-blue) 28%, transparent) 28%,
+    color-mix(in srgb, var(--agent-aura-violet) 18%, transparent) 52%,
+    color-mix(in srgb, var(--agent-aura-sky) 28%, transparent) 76%,
+    color-mix(in srgb, var(--agent-aura-cyan) 18%, transparent) 100%
+  );
+  background-size: 240% 100%;
+}
+
+.row-dense.agent-active td {
+  border-bottom-color: color-mix(in srgb, var(--agent-aura-sky) 32%, transparent);
+}
+
+.row-dense.agent-active td:first-child {
+  box-shadow: inset 3px 0 0 var(--agent-aura-sky);
+}
+
+.agent-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--agent-aura-sky);
+  box-shadow:
+    0 0 10px var(--agent-aura-sky),
+    0 0 22px color-mix(in srgb, var(--agent-aura-blue) 75%, transparent);
+  animation: agent-live-pulse 1.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row-dense.agent-active,
+  .agent-live-dot {
+    animation: none;
+  }
+}
+
 .row-dense__lead {
   display: flex;
   align-items: center;
@@ -2869,4 +2944,168 @@ tr.row-dense:focus-within .row-dense__actions {
   .toast {
     animation: none;
   }
+}
+
+/* Notification bell (top-right). */
+.notification-bell {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  -webkit-app-region: no-drag;
+}
+
+.topbar .notification-bell__button {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.notification-bell__button:hover {
+  background: var(--control-bg-hover);
+  color: var(--text);
+}
+
+.notification-bell__badge {
+  position: absolute;
+  top: 3px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-foreground);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  font-weight: 700;
+}
+
+.notification-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(380px, 90vw);
+  max-height: min(520px, 70vh);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 10px);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  z-index: 2000;
+  overflow: hidden;
+}
+
+.notification-panel__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--divider);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.notification-panel__mark {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.notification-panel__mark:hover { color: var(--text); }
+
+.notification-panel__list {
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.notification-panel__empty {
+  padding: 24px 14px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.notification-item {
+  padding: 10px;
+  border-radius: var(--radius-sm, 6px);
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.notification-item:hover { background: var(--panel-hover); }
+.notification-item--unread { border-color: var(--border); background: var(--panel-hover); }
+
+.notification-item__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.notification-item__kind {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.notification-item__kind--engine-update,
+.notification-item__kind--app-update { color: var(--warn); }
+.notification-item__kind--engine-installed { color: var(--ok); }
+.notification-item__kind--engine-error { color: var(--danger); }
+
+.notification-item__time {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.notification-item__title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.notification-item__body {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+}
+
+.notification-item__action {
+  margin-top: 8px;
+  padding: 5px 10px;
+  font-size: 11px;
+  border-radius: var(--radius-sm, 6px);
+  border: 1px solid var(--border);
+  background: var(--control-bg);
+  color: var(--text);
+  cursor: pointer;
+}
+.notification-item__action:hover { background: var(--control-bg-hover); }
+.notification-item__action:disabled { opacity: 0.6; cursor: default; }
+
+.notification-item__link {
+  display: inline-block;
+  margin-top: 6px;
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-decoration: underline;
 }

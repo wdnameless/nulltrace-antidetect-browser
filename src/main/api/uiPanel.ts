@@ -39,8 +39,23 @@ export const PANEL_HTML = `<!doctype html>
   #toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#c0392b; color:#fff; padding:9px 16px; border-radius:8px; font-size:13px; opacity:0; transition:.25s; pointer-events:none; z-index:99;}
   #viewer { position:fixed; inset:0; background:#000; z-index:20; display:none; flex-direction:column; }
   #vbar { display:flex; gap:10px; align-items:center; padding:8px 12px; background:#1a1f26; border-bottom:1px solid #2a3038; font-size:13px; }
-  #vwrap { flex:1; overflow:auto; display:flex; align-items:center; justify-content:center; }
-  canvas { max-width:100%; max-height:100%; cursor:crosshair; outline:none; }
+  #vwrap { flex:1; overflow:auto; display:flex; align-items:center; justify-content:center; padding:24px; }
+  #vstage { position:relative; isolation:isolate; display:inline-flex; padding:10px; border-radius:16px; background:#0b1020; }
+  #vstage::before { content:''; position:absolute; inset:-10px; border-radius:24px; background:conic-gradient(from var(--aura-angle, 0deg), #38bdf8, #3b82f6, #a855f7, #22d3ee, #38bdf8); filter:blur(16px); opacity:0; transition:opacity .35s ease; z-index:-1; pointer-events:none; }
+  #vstage::after { content:''; position:absolute; inset:-2px; border-radius:18px; padding:2px; background:conic-gradient(from var(--aura-angle, 0deg), rgba(56,189,248,.95), rgba(59,130,246,.5), rgba(168,85,247,.9), rgba(34,211,238,.95), rgba(56,189,248,.95)); opacity:0; transition:opacity .35s ease; pointer-events:none; -webkit-mask:linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite:xor; mask-composite:exclude; z-index:2; }
+  canvas { position:relative; z-index:1; display:block; max-width:calc(100vw - 96px); max-height:calc(100vh - 180px); border-radius:8px; background:#000; cursor:crosshair; outline:none; }
+  @property --aura-angle { syntax:'<angle>'; initial-value:0deg; inherits:false; }
+  @keyframes aura-spin { to { --aura-angle:360deg; } }
+  @keyframes aura-pulse { 0%,100% { opacity:.65; } 50% { opacity:1; } }
+  #viewer.agent-active #vstage { box-shadow:inset 0 0 24px rgba(56,189,248,.12), 0 0 36px rgba(59,130,246,.35); }
+  #viewer.agent-active #vstage::before { opacity:.75; animation:aura-spin 6s linear infinite, aura-pulse 2.4s ease-in-out infinite; }
+  #viewer.agent-active #vstage::after { opacity:1; animation:aura-spin 6s linear infinite; }
+  #vagent { display:none; align-items:center; gap:6px; margin-left:8px; padding:2px 9px; border:1px solid rgba(56,189,248,.35); border-radius:99px; color:#7dd3fc; font-size:12px; white-space:nowrap; }
+  #viewer.agent-active #vagent { display:inline-flex; }
+  #vagent::before { content:''; width:7px; height:7px; border-radius:50%; background:#38bdf8; box-shadow:0 0 10px #38bdf8; animation:aura-pulse 1.2s ease-in-out infinite; }
+  @media (prefers-reduced-motion: reduce) {
+    #viewer.agent-active #vstage::before, #viewer.agent-active #vstage::after, #vagent::before { animation:none; }
+  }
 </style>
 </head>
 <body>
@@ -82,10 +97,11 @@ export const PANEL_HTML = `<!doctype html>
   <div id="vbar">
     <b id="vname"></b>
     <span id="vstat" style="color:#9aa4b2"></span>
+    <span id="vagent">Agent is using this browser</span>
     <span style="flex:1"></span>
     <button class="red" onclick="closeViewer()">Close viewer</button>
   </div>
-  <div id="vwrap"><canvas id="cv" tabindex="0"></canvas></div>
+  <div id="vwrap"><div id="vstage"><canvas id="cv" tabindex="0"></canvas></div></div>
 </div>
 
 <div id="toast"></div>
@@ -96,6 +112,33 @@ export const PANEL_HTML = `<!doctype html>
 var KEY = localStorage.getItem('antidetect_key') || '';
 var profiles = [];
 var ws = null, vctx = null, vmeta = null, vprofileId = null;
+var auraTimer = null, viewerEvents = null;
+
+function setAgentAura(on){
+  var viewer = document.getElementById('viewer');
+  if(viewer) viewer.classList.toggle('agent-active', !!on);
+}
+function markAgentActive(){
+  window.clearTimeout(auraTimer);
+  setAgentAura(true);
+  auraTimer = window.setTimeout(function(){ setAgentAura(false); auraTimer = null; }, 4000);
+}
+function disconnectViewerEvents(){
+  if(viewerEvents){ try{ viewerEvents.close(); }catch(e){} viewerEvents = null; }
+  window.clearTimeout(auraTimer);
+  auraTimer = null;
+  setAgentAura(false);
+}
+function connectViewerEvents(profileId){
+  disconnectViewerEvents();
+  if(typeof EventSource === 'undefined') return;
+  viewerEvents = new EventSource('/api/v1/events/stream?key=' + encodeURIComponent(KEY));
+  viewerEvents.onmessage = function(ev){
+    var m; try{ m = JSON.parse(ev.data); }catch(e){ return; }
+    if(m.type === 'agent-activity' && m.event && m.event.profileId === profileId) markAgentActive();
+    else if(m.type === 'profile-status' && m.profileId === profileId && m.status !== 'running') setAgentAura(false);
+  };
+}
 
 function toast(m){ var t=document.getElementById('toast'); t.textContent=m; t.style.opacity=1; setTimeout(function(){t.style.opacity=0},2600); }
 function esc(s){ var d=document.createElement('div'); d.textContent=String(s==null?'':s); return d.innerHTML; }
@@ -247,6 +290,7 @@ function openViewer(id, btn){
   document.getElementById('vname').textContent = btn ? (btn.closest('tr').children[0].textContent) : id;
   document.getElementById('vstat').textContent = 'connecting…';
   document.getElementById('viewer').style.display='flex';
+  connectViewerEvents(id);
   cv.focus();
   var proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
   var url = proto + location.host + '/cdp-view/' + encodeURIComponent(id) + '?key=' + encodeURIComponent(KEY);
@@ -275,6 +319,7 @@ function openViewer(id, btn){
   };
 }
 function closeViewer(){
+  disconnectViewerEvents();
   if(ws){ try{ws.close()}catch(e){} ws=null; }
   document.getElementById('viewer').style.display='none';
   refresh();

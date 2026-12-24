@@ -30,6 +30,7 @@ import { Databases } from './pages/Databases';
 import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { AutomationPanel } from './components/AutomationPanel';
 import { ToastStack } from './components/Toasts';
+import { NotificationBell } from './components/NotificationBell';
 import {
   ProfilesIcon,
   ProxiesIcon,
@@ -225,6 +226,13 @@ export function App() {
   // the backend answers "unknown". Upgraded when /status answers a real value.
   const [appVersion, setAppVersion] = useState<string>(() => (typeof __APP_VERSION__ === 'string' && __APP_VERSION__ !== 'unknown' ? __APP_VERSION__ : ''));
   const [hasRunUpdateCheck, setHasRunUpdateCheck] = useState<boolean>(false);
+  const appUpdateCheckStartedRef = useRef(false);
+
+  useEffect(() => {
+    if (!ready || appUpdateCheckStartedRef.current) return;
+    appUpdateCheckStartedRef.current = true;
+    void window.antidetect?.update?.check?.().catch(() => undefined);
+  }, [ready]);
 
   useEffect(() => {
     api.status()
@@ -246,7 +254,17 @@ export function App() {
     }) | undefined;
     const unsub = apiObj?.onUpdateStatus?.((s) => {
       setHasRunUpdateCheck(true);
-      setKernelUpdateState(normalizeUpdateStatus(s));
+      const normalized = normalizeUpdateStatus(s);
+      setKernelUpdateState(normalized);
+      if (normalized.state === 'available') {
+        const version = normalized.info?.version || 'new';
+        void api.notificationAdd({
+          kind: 'app-update',
+          title: `App update ${version} is available`,
+          body: normalized.info?.releaseNotes?.slice(0, 240) || 'A new version of the desktop application is ready.',
+          dedupeKey: `app-update:${version}`,
+        }).catch(() => undefined);
+      }
     });
     return () => unsub?.();
   }, []);
@@ -541,6 +559,7 @@ export function App() {
             window controls, which is all a frameless titlebar should own. */}
         <header className="topbar" data-tauri-drag-region="">
           <div className="topbar-drag-region" data-tauri-drag-region="" />
+          <NotificationBell />
           {hasNativeWindow ? (
             <div className="window-controls">
               <button

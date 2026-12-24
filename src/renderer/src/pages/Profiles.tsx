@@ -114,6 +114,8 @@ export function Profiles({
   const [pageSize, setPageSize] = useState(50);
   const [total, setTotal] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [agentActiveIds, setAgentActiveIds] = useState<Set<string>>(new Set());
+  const agentGlowTimersRef = useRef<Map<string, number>>(new Map());
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [endpoint, setEndpoint] = useState<{ id: string; ws: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -766,11 +768,42 @@ const NOISE_SURFACES = [
    * `eventsStream.ts` for the connection itself.
    */
   useEffect(() => {
+    const timers = agentGlowTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) window.clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  useEffect(() => {
     return subscribeToEvents((event) => {
       // `profile-status` is what this subscription originally carried, and it must stay: it is how
       // an agent-opened profile appears in the table.
       if (event.type === 'profile-status') {
         void loadProfiles();
+        return;
+      }
+      // Agent activity is the "blue aura" state: the profile's browser is being driven.
+      // Hold the highlight briefly so a burst of clicks/navigations reads as one live session.
+      if (event.type === 'agent-activity' && event.event.profileId) {
+        const profileId = event.event.profileId;
+        setAgentActiveIds((prev) => {
+          if (prev.has(profileId)) return prev;
+          const next = new Set(prev);
+          next.add(profileId);
+          return next;
+        });
+        window.clearTimeout(agentGlowTimersRef.current.get(profileId));
+        const timer = window.setTimeout(() => {
+          agentGlowTimersRef.current.delete(profileId);
+          setAgentActiveIds((prev) => {
+            if (!prev.has(profileId)) return prev;
+            const next = new Set(prev);
+            next.delete(profileId);
+            return next;
+          });
+        }, 4000);
+        agentGlowTimersRef.current.set(profileId, timer);
         return;
       }
       // `proxy-geo` matters here too: the PROXY column belongs to this table, and a check queued by
@@ -2236,7 +2269,11 @@ const NOISE_SURFACES = [
               )
             ) : (
               filteredProfiles.map((p) => (
-                <tr key={p.user_id} className={`row-dense ${selectedIds.has(p.user_id) ? 'selected-row' : ''}`}>
+                <tr
+                  key={p.user_id}
+                  data-agent-active={agentActiveIds.has(p.user_id) ? 'true' : undefined}
+                  className={`row-dense ${selectedIds.has(p.user_id) ? 'selected-row' : ''} ${agentActiveIds.has(p.user_id) ? 'agent-active' : ''}`}
+                >
                   <td style={{ textAlign: 'center' }}>
                     <span className="row-dense__check">
                       <input
@@ -2256,10 +2293,22 @@ const NOISE_SURFACES = [
                           style={{ width: 10, height: 10, borderRadius: 999, background: p.color, flexShrink: 0, border: '1px solid rgba(255,255,255,0.25)' }}
                         />
                       ) : null}
+                      {agentActiveIds.has(p.user_id) ? (
+                        <span
+                          className="agent-live-dot"
+                          data-testid="agent-live-dot"
+                          title="Agent is using this browser"
+                          aria-label="Agent is using this browser"
+                        />
+                      ) : null}
                       <strong style={{ fontSize: 13, color: 'var(--text)' }}>{p.name || 'Unnamed Profile'}</strong>
                       {p.browser_type === 'android' ? (
                         <span className="badge running" style={{ fontSize: 10, padding: '1px 6px' }}>
                           Android
+                        </span>
+                      ) : p.browser_type === 'firefox' ? (
+                        <span className="badge" style={{ fontSize: 10, padding: '1px 6px' }}>
+                          Camoucat
                         </span>
                       ) : null}
                       <span className="row-dense__group">
@@ -2907,7 +2956,8 @@ const NOISE_SURFACES = [
                       value={browserType}
                       onChange={(e) => setBrowserType(e.target.value)}
                     >
-                      <option value="chromium">Chromium</option>
+                      <option value="chromium">Fury (Chromium)</option>
+                      <option value="firefox">Camoucat (Firefox)</option>
                       <option value="android">Android</option>
                     </select>
                   </div>

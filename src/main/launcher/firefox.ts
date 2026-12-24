@@ -2,8 +2,8 @@
 // Unlike Chromium (CDP ws endpoint), Camoufox does not expose a connectable
 // ws endpoint via CLI flags — the service holds the playwright.firefox instance
 // and exposes control through API methods (newPage/navigate/evaluate/title/stop).
-import { firefox, type Browser, type Page } from 'playwright';
-import { getCamoufoxPath } from '../config';
+import { firefox, type Browser, type BrowserContext, type Page } from 'playwright';
+import { getCamoucatPath } from '../config';
 
 export interface FirefoxStartOptions {
   profileId: string;
@@ -27,7 +27,8 @@ export interface FirefoxPageResult {
 }
 
 interface RunningFirefox {
-  browser: Browser;
+  browser?: Browser;
+  context?: BrowserContext;
   page: Page | null;
 }
 
@@ -56,9 +57,9 @@ export async function startFirefox(opts: FirefoxStartOptions | Record<string, un
     return { ok: true, title: existing.page ? await existing.page.title().catch(() => '') : undefined };
   }
 
-  const executable = getCamoufoxPath();
+  const executable = getCamoucatPath();
   if (!executable) {
-    return { ok: false, error: 'Camoufox not found (run: download camoufox into data/chromium/camoufox/extracted)' };
+    return { ok: false, error: 'Camoucat not found (install the Camoucat core in Settings)' };
   }
 
   /*
@@ -72,20 +73,11 @@ export async function startFirefox(opts: FirefoxStartOptions | Record<string, un
    * and the orphan survived until the app exited.
    */
   let launched: Browser | undefined;
+  let launchedContext: BrowserContext | undefined;
   try {
-    const browser = await firefox.launch({
+    const baseOptions = {
       executablePath: executable,
       headless: false,
-      firefoxUserPrefs: {
-        'browser.startup.page': 0,
-        'browser.shell.checkDefaultBrowser': false,
-        'browser.aboutConfig.showWarning': false,
-      },
-    });
-    launched = browser;
-
-    const context = await browser.newContext({
-      userAgent: undefined,
       locale: o.lang ?? 'en-US',
       timezoneId: o.timezone ?? undefined,
       proxy: o.proxyServer
@@ -95,10 +87,23 @@ export async function startFirefox(opts: FirefoxStartOptions | Record<string, un
             password: o.proxyAuth?.password,
           }
         : undefined,
-    });
+      firefoxUserPrefs: {
+        'browser.startup.page': 0,
+        'browser.shell.checkDefaultBrowser': false,
+        'browser.aboutConfig.showWarning': false,
+      },
+    };
 
-    const page = await context.newPage();
-    running.set(o.profileId, { browser, page });
+    // A persistent context keeps cookies/localStorage and the previous session
+    // in the profile's own directory, exactly as the Chromium launcher does.
+    const context = o.userDataDir
+      ? await firefox.launchPersistentContext(o.userDataDir, baseOptions)
+      : (() => { throw new Error('userDataDir is required for Camoucat'); })();
+    launchedContext = context;
+    launched = context.browser() ?? undefined;
+
+    const page = context.pages()[0] ?? (await context.newPage());
+    running.set(o.profileId, { browser: launched, context, page });
 
     // start_urls are convenience; not fatal if a navigation fails.
     if (o.startUrls?.length && page) {
@@ -111,14 +116,10 @@ export async function startFirefox(opts: FirefoxStartOptions | Record<string, un
 
     return { ok: true, url: page.url() };
   } catch (err) {
-    if (launched) {
-      // Best-effort: the error we are already returning is the one worth reporting, and a failure
-      // to close must not replace it.
-      try {
-        await launched.close();
-      } catch {
-        // The process may already be gone.
-      }
+    if (launchedContext) {
+      try { await launchedContext.close(); } catch { /* ignore */ }
+    } else if (launched) {
+      try { await launched.close(); } catch { /* ignore */ }
     }
     return { ok: false, error: toError(err) };
   }
@@ -164,7 +165,8 @@ export async function stopFirefox(profileId: string): Promise<FirefoxPageResult>
   const rec = running.get(profileId);
   if (!rec) return { ok: true };
   try {
-    await rec.browser.close();
+    if (rec.context) await rec.context.close();
+    else if (rec.browser) await rec.browser.close();
   } catch (err) {
     return { ok: false, error: toError(err) };
   } finally {

@@ -46,6 +46,7 @@ import {
 import { getStealthSigningKey } from '../security/stealthKey';
 import { DATA_DIR } from '../config';
 import { mergeManagedBookmarks, getProfileGroupBookmarks } from '../folders/bookmarks';
+import { buildFuryCoreConfig, isFuryExecutable, spawnFuryProcess } from './furyConfig';
 
 interface RunningProfile {
   pid: number;
@@ -268,7 +269,7 @@ export async function buildChromiumArgs(
   // read of `cfg` in this long function ambiguous about which shape it sees.
   const stealthCfg =
     cfg.stealth && cfg.fingerprint && cfg.fingerprint.seed > 0
-      ? { ...cfg.stealth, engineCovers: { canvas: true, deviceMemory: true, clientHints: true, webgl: true } }
+      ? { ...cfg.stealth, engineCovers: { canvas: true, deviceMemory: true, clientHints: true, webgl: true, rects: true } }
       : cfg.stealth;
   const args: string[] = [
     `--user-data-dir=${cfg.userDataDir}`,
@@ -761,7 +762,17 @@ export async function startProfile(cfg: LaunchConfig): Promise<StartResult> {
         `Browser binary not found at "${executable}". Install the browser kernel in Settings, or set CHROMIUM_PATH.`
       );
     }
-    child = spawn(executable, args, { stdio: 'ignore' });
+    if (isFuryExecutable(executable)) {
+      // Fury reads its persona from an inherited file, not argv. Build the
+      // schema-v1 JSON here; the carrier opens a private file and hands the
+      // child an fd (Unix) or inheritable HANDLE (Windows).
+      const timezone =
+        cfg.fingerprint?.timezone ?? cfg.proxyTimezone ?? cfg.timezone ?? (await detectMachineTimezone()) ?? undefined;
+      const locale = cfg.fingerprint?.lang ?? cfg.stealth?.locale ?? 'en-US';
+      child = spawnFuryProcess(executable, args, buildFuryCoreConfig(cfg, { timezone, locale }));
+    } else {
+      child = spawn(executable, args, { stdio: 'ignore' });
+    }
   } catch (err) {
     if (proxyRelayCleanup) proxyRelayCleanup();
     if (tunnel) void tunnel.close();

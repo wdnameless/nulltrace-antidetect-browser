@@ -754,6 +754,43 @@ export interface AndroidStreamTicket {
 }
 
 
+export interface EngineStatus {
+  engineId: 'fury' | 'camoucat';
+  label: string;
+  platform: string;
+  supported: boolean;
+  installedVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  publishedAt?: string;
+  checkedAt: number;
+  error?: string;
+  executablePath: string | null;
+  progress: {
+    running: boolean;
+    engineId: string;
+    version: string;
+    received: number;
+    total: number;
+    error?: string;
+  } | null;
+}
+
+export interface NotificationItem {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  readAt?: number;
+  dedupeKey?: string;
+  action?: { type: 'engine-install'; engineId: string; version: string };
+  link?: string;
+}
+
 export const api = {
   status: () => request<{ status: string; version: string }>('/status'),
   list: (opts?: { groupId?: string | null; page?: number; pageSize?: number; search?: string | null; platform?: string | null; status?: string | null; tagId?: string | null }) => {
@@ -888,6 +925,33 @@ export const api = {
     request<{ installed: string | null; latest: string | null; updateAvailable: boolean; releaseUrl?: string; error?: string }>(
       '/api/v1/kernel/check-update'
     ),
+  engines: () =>
+    request<{ engines: EngineStatus[] }>('/api/v1/engines'),
+  engineCheck: () =>
+    request<{ engines: EngineStatus[] }>('/api/v1/engines/check', { method: 'POST' }),
+  engineInstall: (engineId: string, version?: string) =>
+    request<{ started: boolean; engineId: string; label?: string; alreadyRunning?: boolean }>(
+      `/api/v1/engines/${encodeURIComponent(engineId)}/install`,
+      { method: 'POST', body: JSON.stringify(version ? { version } : {}) }
+    ),
+  notificationsList: (limit = 50) =>
+    request<{ list: NotificationItem[]; unread: number }>(`/api/v1/notifications?limit=${limit}`),
+  notificationsRead: (id?: string) =>
+    request<{ unread: number }>('/api/v1/notifications/read', {
+      method: 'POST',
+      body: JSON.stringify(id ? { id } : {}),
+    }),
+  notificationAdd: (body: {
+    kind: 'app-update' | 'update-log' | 'info';
+    title: string;
+    body?: string;
+    dedupeKey?: string;
+    link?: string;
+  }) =>
+    request<NotificationItem>('/api/v1/notifications', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   bulkStart: (user_ids: string[]) =>
     request<{ succeeded: Array<{ user_id: string }>; failed: Array<{ user_id: string; error: string }>; total: number }>(
       '/api/v1/browser-profile/bulk-start',

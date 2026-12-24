@@ -4,6 +4,7 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
 import { findKernelExecutable } from './util/kernelLayout';
+import { getLatestInstalledEngine } from './engines/engineLayout';
 
 // Base directory for app settings (settings.json). Electron sets ANTIDETECT_SETTINGS_DIR
 // to app.getPath('userData'); standalone service falls back to ~/.antidetect.
@@ -792,6 +793,12 @@ export function getChromiumPath(): string {
     return process.env.CHROMIUM_PATH;
   }
 
+  // Fury is the primary Chromium core once installed. Existing profiles keep
+  // pointing at the same user-data-dir, so switching cores preserves cookies and
+  // sessions; the legacy fingerprint-chromium build remains the fallback.
+  const fury = getLatestInstalledEngine(CHROMIUM_DIR, 'fury');
+  if (fury) return fury.executablePath;
+
   const fingerprintKernel = findFingerprintChromium();
   if (fingerprintKernel) return fingerprintKernel;
 
@@ -848,12 +855,22 @@ export function getChromiumPath(): string {
   return process.platform === 'win32' ? 'chrome.exe' : process.platform === 'darwin' ? 'Google Chrome' : 'google-chrome';
 }
 
-/** Resolve the Camoufox (Firefox) executable, or null if not installed. */
-export function getCamoufoxPath(): string | null {
+/** Resolve the Camoucat (Firefox) executable, or null if not installed. */
+export function getCamoucatPath(): string | null {
+  if (process.env.CAMOUCAT_PATH && process.env.CAMOUCAT_PATH.length > 0) {
+    return process.env.CAMOUCAT_PATH;
+  }
   if (process.env.CAMOUFOX_PATH && process.env.CAMOUFOX_PATH.length > 0) {
     return process.env.CAMOUFOX_PATH;
   }
+  const cam = getLatestInstalledEngine(CHROMIUM_DIR, 'camoucat');
+  if (cam) return cam.executablePath;
   return findCamoufox();
+}
+
+/** Backwards-compatible name used by older callers. */
+export function getCamoufoxPath(): string | null {
+  return getCamoucatPath();
 }
 
 /**

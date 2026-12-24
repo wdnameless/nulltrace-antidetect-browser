@@ -374,6 +374,91 @@ describe('Stealth Hardening & Noise Integration (Slice A)', () => {
       expect(desc.enumerable).toBe(false);
       expect(desc.configurable).toBe(true);
     });
+
+    it('exposes only native own properties on hooked methods and getters', () => {
+      const { context } = createMockBrowserContext({
+        mobile: false,
+        logicalPlatform: 'windows',
+      });
+
+      const res = vm.runInContext(
+        `(() => {
+          const inspect = (fn) => {
+            let ctorError = null;
+            try { new fn(); } catch (e) { ctorError = e && e.name; }
+            return {
+              ownNames: Object.getOwnPropertyNames(fn),
+              hasPrototype: 'prototype' in fn,
+              ctorError,
+              source: Function.prototype.toString.call(fn),
+            };
+          };
+          const platformGetter = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform').get;
+          return {
+            getImageData: inspect(CanvasRenderingContext2D.prototype.getImageData),
+            toDataURL: inspect(HTMLCanvasElement.prototype.toDataURL),
+            getParameter: inspect(WebGLRenderingContext.prototype.getParameter),
+            toString: inspect(Function.prototype.toString),
+            platformGetter: inspect(platformGetter),
+          };
+        })()`,
+        context
+      );
+
+      expect(res.getImageData.ownNames).toEqual(['length', 'name']);
+      expect(res.getImageData.hasPrototype).toBe(false);
+      expect(res.getImageData.ctorError).toBe('TypeError');
+      expect(res.getImageData.source).toBe('function getImageData() { [native code] }');
+
+      expect(res.toDataURL.ownNames).toEqual(['length', 'name']);
+      expect(res.toDataURL.hasPrototype).toBe(false);
+      expect(res.toDataURL.source).toBe('function toDataURL() { [native code] }');
+
+      expect(res.getParameter.ownNames).toEqual(['length', 'name']);
+      expect(res.getParameter.hasPrototype).toBe(false);
+
+      expect(res.toString.ownNames).toEqual(['length', 'name']);
+      expect(res.toString.hasPrototype).toBe(false);
+      expect(res.toString.ctorError).toBe('TypeError');
+
+      expect(res.platformGetter.ownNames).toEqual(['length', 'name']);
+      expect(res.platformGetter.hasPrototype).toBe(false);
+      expect(res.platformGetter.ctorError).toBe('TypeError');
+      expect(res.platformGetter.source).toBe('function get platform() { [native code] }');
+    });
+
+    it('keeps synthetic sensor constructors constructible without ordinary-function own properties', () => {
+      const { context } = createMockBrowserContext({
+        mobile: true,
+        logicalPlatform: 'android',
+      });
+
+      const res = vm.runInContext(
+        `(() => {
+          const Ctor = Accelerometer;
+          const instance = new Ctor({ frequency: 50 });
+          const names = Object.getOwnPropertyNames(Ctor);
+          const hasOwnArguments = Object.prototype.hasOwnProperty.call(Ctor, 'arguments');
+          const hasOwnCaller = Object.prototype.hasOwnProperty.call(Ctor, 'caller');
+          return {
+            names,
+            hasOwnArguments,
+            hasOwnCaller,
+            instanceOk: instance instanceof Ctor,
+            hasStart: typeof instance.start === 'function',
+            source: Function.prototype.toString.call(Ctor),
+          };
+        })()`,
+        context
+      );
+
+      expect(res.instanceOk).toBe(true);
+      expect(res.hasStart).toBe(true);
+      expect(res.names).toEqual(['length', 'name', 'prototype']);
+      expect(res.hasOwnArguments).toBe(false);
+      expect(res.hasOwnCaller).toBe(false);
+      expect(res.source).toBe('function Accelerometer() { [native code] }');
+    });
   });
 
   describe('Canvas 2D & WebGL Noise', () => {
@@ -578,6 +663,60 @@ describe('Stealth Hardening & Noise Integration (Slice A)', () => {
       expect(Math.abs(res1.elemRect.y - 20)).toBeLessThanOrEqual(0.00010001);
       expect(Math.abs(res1.elemRect.width - 100)).toBeLessThanOrEqual(0.00010001);
       expect(Math.abs(res1.elemRect.height - 50)).toBeLessThanOrEqual(0.00010001);
+    });
+
+    it('keeps DOMRectList item and method identities stable across reads', () => {
+      const { context } = createMockBrowserContext({ mobile: false, logicalPlatform: 'windows', seed: 123 });
+
+      const res = vm.runInContext(
+        `(() => {
+          const list = new Element().getClientRects();
+          const item = list.item;
+          return {
+            itemStable: list.item === list.item,
+            itemIsSame: item === list.item,
+            ownNames: Object.getOwnPropertyNames(item),
+            hasPrototype: 'prototype' in item,
+            source: Function.prototype.toString.call(item),
+            firstX: list.item(0).x,
+          };
+        })()`,
+        context
+      );
+
+      expect(res.itemStable).toBe(true);
+      expect(res.itemIsSame).toBe(true);
+      expect(res.ownNames).toEqual(['length', 'name']);
+      expect(res.hasPrototype).toBe(false);
+      expect(res.source).toBe('function item() { [native code] }');
+      expect(Math.abs(res.firstX - 10)).toBeLessThanOrEqual(0.00010001);
+    });
+
+    it('stands down the DOMRect hook when the kernel covers clientrects', () => {
+      const { context } = createMockBrowserContext({
+        mobile: false,
+        logicalPlatform: 'windows',
+        seed: 123,
+        rectsNoise: true,
+        engineCovers: { rects: true },
+      });
+
+      const res = vm.runInContext(
+        `(() => {
+          const list = new Element().getClientRects();
+          return {
+            itemStable: list.item === list.item,
+            first: list.item(0).toJSON(),
+          };
+        })()`,
+        context
+      );
+
+      expect(res.itemStable).toBe(true);
+      expect(res.first.x).toBe(10);
+      expect(res.first.y).toBe(20);
+      expect(res.first.width).toBe(100);
+      expect(res.first.height).toBe(50);
     });
   });
 

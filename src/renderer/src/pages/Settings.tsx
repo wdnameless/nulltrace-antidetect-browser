@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getApiBase, api } from '../api';
+import { getApiBase, api, type EngineStatus } from '../api';
 import type { UpdateStatus } from '../global';
 import { isUpdatesUnconfigured, normalizeUpdateStatus } from '../updateStatus';
 import { useI18n, type Lang } from '../i18n';
@@ -91,6 +91,110 @@ function AndroidEngineSettings() {
       </div>
       <p className="hint">
         {t('The emulator binaries and system image are acquired on demand to keep the application lightweight.')}
+      </p>
+    </div>
+  );
+}
+
+function BrowserEnginesSettings() {
+  const [engines, setEngines] = useState<EngineStatus[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = async () => {
+    try {
+      const res = await api.engines();
+      if (res.code === 0 && res.data) setEngines(res.data.engines || []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    setLoading(true);
+    void load().finally(() => setLoading(false));
+    const interval = setInterval(() => { void load(); }, 4000);
+    return () => clearInterval(interval);
+  }, []);
+
+  const check = async () => {
+    setChecking(true);
+    setError('');
+    try {
+      const res = await api.engineCheck();
+      if (res.code === 0 && res.data) setEngines(res.data.engines || []);
+      else setError(res.msg || 'Check failed');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const install = async (engineId: string, version?: string) => {
+    setError('');
+    try {
+      await api.engineInstall(engineId, version);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div className="panel">
+      <div className="panel-header">Browser Engines (Fury &amp; Camoucat)</div>
+      <div className="setting-row">
+        <span className="setting-label">GitHub Releases</span>
+        <button type="button" className="btn" onClick={() => void check()} disabled={checking}>
+          <RefreshIcon size={14} />
+          <span>{checking ? 'Checking…' : 'Check for engine updates'}</span>
+        </button>
+      </div>
+      {error ? <p className="hint" style={{ color: 'var(--danger)' }}>{error}</p> : null}
+      {engines.map((eng) => {
+        const p = eng.progress;
+        const percent = p && p.total > 0 ? Math.min(100, Math.round((p.received / p.total) * 100)) : null;
+        const canInstall = eng.supported && (!eng.installedVersion || eng.updateAvailable);
+        return (
+          <div key={eng.engineId} className="setting-row" style={{ alignItems: 'flex-start' }}>
+            <span className="setting-label">
+              {eng.label}
+              <br />
+              <small style={{ color: 'var(--text-secondary)', fontWeight: 400 }}>
+                {eng.installedVersion ? `installed ${eng.installedVersion}` : 'not installed'}
+                {eng.latestVersion ? ` · latest ${eng.latestVersion}` : ''}
+              </small>
+            </span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              {!eng.supported ? (
+                <span className="hint" style={{ margin: 0 }}>Not published for {eng.platform}</span>
+              ) : p?.running ? (
+                <span className="hint" style={{ margin: 0 }}>
+                  {eng.label} {p.version}: {percent !== null ? `${percent}%` : `${Math.round(p.received / 1024 / 1024)} MB`}
+                </span>
+              ) : canInstall ? (
+                <button type="button" className="btn btn-primary" onClick={() => void install(eng.engineId, eng.latestVersion || undefined)}>
+                  {eng.installedVersion ? 'Update' : 'Install'}
+                </button>
+              ) : (
+                <span className="hint" style={{ margin: 0, color: 'var(--ok)' }}>✓ Up to date</span>
+              )}
+              {eng.releaseUrl ? (
+                <a href={eng.releaseUrl} target="_blank" rel="noreferrer" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  Releases ↗
+                </a>
+              ) : null}
+            </span>
+          </div>
+        );
+      })}
+      {loading && engines.length === 0 ? <p className="hint">Loading engines…</p> : null}
+      <p className="hint">
+        Fury is the default Chromium engine. Installing it switches every Chromium profile to Fury automatically;
+        existing profile folders (cookies, storage, sessions) are reused without migration. Camoucat is the Firefox engine.
+        Updates are checked in the background and appear in the top-right bell.
       </p>
     </div>
   );
@@ -1093,6 +1197,7 @@ export function Settings() {
 
           {section === 'updates' ? (
             <>
+              <BrowserEnginesSettings />
               <div className="panel">
                 <div className="panel-header">{t('Software Updates')}</div>
                 {updaterAvailable ? (

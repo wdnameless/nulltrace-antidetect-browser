@@ -135,6 +135,11 @@ const STATUS_HUE_TOKENS: Record<string, true> = {
   '--warn-bg': true,
   '--danger': true,
   '--danger-bg': true,
+  // Agent-control aura is a semantic live state, rendered as a blue glow.
+  '--agent-aura-cyan': true,
+  '--agent-aura-blue': true,
+  '--agent-aura-violet': true,
+  '--agent-aura-sky': true,
 };
 
 /**

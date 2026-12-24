@@ -51,7 +51,7 @@ export interface StealthOptions {
    * When the launcher runs a stock binary the kernel covers nothing and this stays falsy, which
    * is why the JavaScript path is retained rather than deleted.
    */
-  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean };
+  engineCovers?: { canvas?: boolean; deviceMemory?: boolean; clientHints?: boolean; webgl?: boolean; rects?: boolean };
   webgpu?: {
     vendor?: string;
     architecture?: string;
@@ -410,6 +410,7 @@ export function buildStealthScript(opts: StealthOptions): string {
     engineCoversDeviceMemory: opts.engineCovers?.deviceMemory ?? false,
     engineCoversClientHints: opts.engineCovers?.clientHints ?? false,
     engineCoversWebgl: opts.engineCovers?.webgl ?? false,
+    engineCoversRects: opts.engineCovers?.rects ?? false,
     audioNoise: opts.audioNoise ?? true,
     rectsNoise: opts.rectsNoise ?? true,
     webglNoise: opts.webglNoise ?? true,
@@ -444,13 +445,23 @@ export function buildStealthScript(opts: StealthOptions): string {
   const nativeFunctions = new WeakSet();
   const customNames = new WeakMap();
 
+  // Native methods are non-constructible: they own only 'length' and 'name', with no
+  // 'prototype', 'arguments' or 'caller'. Wrapping a normal function expression with
+  // defineProperty cannot remove those non-configurable own properties, so expose a
+  // concise-method wrapper instead and register the wrapper itself.
   function makeNative(fn, name, length) {
     if (typeof fn !== 'function') return fn;
-    nativeFunctions.add(fn);
-    if (name) {
-      customNames.set(fn, name);
+    const key = typeof name === 'string' ? name : '';
+    const wrapped = {
+      [key](...args) {
+        return fn.apply(this, args);
+      },
+    }[key];
+    nativeFunctions.add(wrapped);
+    if (typeof name === 'string') customNames.set(wrapped, name);
+    if (typeof name === 'string') {
       try {
-        Object.defineProperty(fn, 'name', {
+        Object.defineProperty(wrapped, 'name', {
           value: name,
           configurable: true,
           writable: false,
@@ -460,7 +471,7 @@ export function buildStealthScript(opts: StealthOptions): string {
     }
     if (typeof length === 'number') {
       try {
-        Object.defineProperty(fn, 'length', {
+        Object.defineProperty(wrapped, 'length', {
           value: length,
           configurable: true,
           writable: false,
@@ -468,10 +479,51 @@ export function buildStealthScript(opts: StealthOptions): string {
         });
       } catch (e) {}
     }
-    return fn;
+    return wrapped;
   }
 
-  const customToString = function toString() {
+  // Synthetic sensor constructors must remain constructible, but still must not leak the
+  // ordinary-function own 'arguments'/'caller' properties. A strict wrapper keeps only
+  // 'length', 'name' and the constructor's 'prototype' - the shape a native constructor has.
+  function makeNativeConstructor(fn, name, length) {
+    if (typeof fn !== 'function') return fn;
+    const wrapped = function () {
+      'use strict';
+      const args = Array.prototype.slice.call(arguments);
+      if (!new.target) return fn.apply(this, args);
+      return Reflect.construct(fn, args, new.target);
+    };
+    try {
+      wrapped.prototype = fn.prototype;
+      if (fn.prototype && typeof fn.prototype === 'object') fn.prototype.constructor = wrapped;
+    } catch (e) {}
+    nativeFunctions.add(wrapped);
+    if (typeof name === 'string') customNames.set(wrapped, name);
+    if (typeof name === 'string') {
+      try {
+        Object.defineProperty(wrapped, 'name', {
+          value: name,
+          configurable: true,
+          writable: false,
+          enumerable: false,
+        });
+      } catch (e) {}
+    }
+    if (typeof length === 'number') {
+      try {
+        Object.defineProperty(wrapped, 'length', {
+          value: length,
+          configurable: true,
+          writable: false,
+          enumerable: false,
+        });
+      } catch (e) {}
+    }
+    return wrapped;
+  }
+
+  let customToString;
+  customToString = makeNative(function toString() {
     if (this === customToString) {
       return 'function toString() { [native code] }';
     }
@@ -483,9 +535,7 @@ export function buildStealthScript(opts: StealthOptions): string {
       return 'function ' + name + '() { [native code] }';
     }
     return origToString.call(this);
-  };
-
-  makeNative(customToString, 'toString', 0);
+  }, 'toString', 0);
 
   try {
     Object.defineProperty(Function.prototype, 'toString', {
@@ -501,9 +551,9 @@ export function buildStealthScript(opts: StealthOptions): string {
     try {
       const orig = target[prop];
       const origLength = (orig && typeof orig.length === 'number') ? orig.length : 0;
-      makeNative(fn, prop, origLength);
+      const wrapped = makeNative(fn, prop, origLength);
       Object.defineProperty(target, prop, {
-        value: fn,
+        value: wrapped,
         writable: true,
         enumerable: false,
         configurable: true,
@@ -514,9 +564,9 @@ export function buildStealthScript(opts: StealthOptions): string {
   function hookGetter(target, prop, getter) {
     if (!target) return;
     try {
-      makeNative(getter, 'get ' + prop, 0);
+      const wrapped = makeNative(getter, 'get ' + prop, 0);
       Object.defineProperty(target, prop, {
-        get: getter,
+        get: wrapped,
         configurable: true,
         enumerable: true,
       });
@@ -867,7 +917,7 @@ export function buildStealthScript(opts: StealthOptions): string {
           }
         }, 'stop', 0);
 
-        return makeNative(SensorBase, name, 0);
+        return makeNativeConstructor(SensorBase, name, 0);
       };
 
       // TODO(engine-parity: sensors)
@@ -1184,7 +1234,7 @@ export function buildStealthScript(opts: StealthOptions): string {
   }
 
   // --- DOMRect / ClientRects Noise ---
-  if (CFG.rectsNoise) {
+  if (CFG.rectsNoise && !CFG.engineCoversRects) {
     function applyRectJitter(rect) {
       if (!rect) return rect;
       const seed = (CFG.seeds.rects ^ Math.round((rect.width || 0) * 100) ^ Math.round((rect.height || 0) * 100) ^ Math.round((rect.x || rect.left || 0) * 100) ^ Math.round((rect.y || rect.top || 0) * 100)) >>> 0;
@@ -1215,24 +1265,23 @@ export function buildStealthScript(opts: StealthOptions): string {
 
     function wrapRectList(rectList) {
       if (!rectList || rectList.length === 0) return rectList;
+      // One wrapper per proxy: returning a fresh function on every read is itself a tell
+      // (list.item === list.item is false on a real DOMRectList-style object).
+      const itemFn = makeNative(function item(index) {
+        const r = rectList.item ? rectList.item(index) : rectList[index];
+        return applyRectJitter(r);
+      }, 'item', 1);
       return new Proxy(rectList, {
         get(target, prop) {
-          if (prop === 'item') {
-            return makeNative(function item(index) {
-              const r = target.item ? target.item(index) : target[index];
-              return applyRectJitter(r);
-            }, 'item', 1);
-          }
+          if (prop === 'item') return itemFn;
           if (typeof prop === 'string' && !isNaN(Number(prop))) {
             const idx = Number(prop);
             const r = target[idx];
             return applyRectJitter(r);
           }
-          const val = Reflect.get(target, prop);
-          if (typeof val === 'function') {
-            return val.bind(target);
-          }
-          return val;
+          // Do not bind non-item methods: a bound function has a new identity and name.
+          // Returning the prototype method keeps list.X === DOMRectList.prototype.X.
+          return Reflect.get(target, prop);
         }
       });
     }

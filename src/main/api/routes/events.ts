@@ -26,6 +26,7 @@ import { getApiKey } from '../../config';
 import { onProfileStatusChange } from '../../profiles/profileManager';
 import { onProxyGeoResolved } from '../../proxy/proxyManager';
 import { onAgentActivity, publishAgentActivity, MCP_TOOL_LABELS, type AgentActivityEvent } from '../../agentActivity';
+import { subscribeNotifications } from '../../engines/notifications';
 
 export const eventsRouter = Router();
 
@@ -117,6 +118,10 @@ eventsRouter.get('/api/v1/events/stream', (req: Request, res: Response) => {
     write(res, { type: 'proxy-geo', proxyId, at: Date.now() });
   });
 
+  const unsubscribeNotifications = subscribeNotifications((notification) => {
+    write(res, { type: 'notification', notification });
+  });
+
   const keepAlive = setInterval(() => {
     try {
       res.write(': keep-alive\n\n');
@@ -130,6 +135,7 @@ eventsRouter.get('/api/v1/events/stream', (req: Request, res: Response) => {
     unsubscribeStatus();
     unsubscribeActivity();
     unsubscribeGeo();
+    unsubscribeNotifications();
     openStreams.delete(res);
   };
 

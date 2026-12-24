@@ -23,6 +23,7 @@ import extensionsRoutes from './routes/extensions';
 import batchRoutes from './routes/batch';
 import logsRoutes from './routes/logs';
 import kernelRoutes from './routes/kernel';
+import engineRoutes from './routes/engines';
 import cloudRoutes from './routes/cloud';
 import teamsRoutes from './routes/teams';
 import syncRoutes from './routes/sync';
@@ -307,6 +308,7 @@ export function createApp(): Express {
   app.use(batchRoutes);
 app.use(logsRoutes);
 app.use(kernelRoutes);
+app.use(engineRoutes);
 app.use(cloudRoutes);
 app.use(teamsRoutes);
 app.use(syncRoutes);

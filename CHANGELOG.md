@@ -1,4 +1,15 @@
 # Changelog
+## [0.6.92] - 2026-12-24
+
+### Added — Fury and Camoucat cores, update tracking, notification bell, agent aura
+
+- **Fury (Chromium) and Camoucat (Firefox) engines.** Engine layout and installer cover Windows x64, macOS arm64/x64 and Linux x64/arm64 where the upstream project publishes an asset. Fury is preferred for `browser_type: 'chromium'` and receives its schema-v1 persona through an inherited file (`--fury-fp-fd` on Unix, `--fury-fp-file-handle` on Windows), not argv. Camoucat launches through Playwright's `launchPersistentContext`, keeping each profile's cookies and session state in its own `user-data-dir`. The legacy fingerprint-chromium and Camoufox layouts remain fallbacks when the new cores are not installed.
+- **GitHub Releases update tracking.** The service checks Fury and Camoucat releases at startup and every six hours, compares the installed version with the latest asset for the current platform, verifies SHA-256 before extraction, and installs into versioned directories. This touches only downloaded upstream kernels, not a patched copy of either browser.
+- **Notification bell.** The top-right bell shows unread counts and update logs for engine releases and desktop-app updates, with an install action for available engine versions. Notifications persist in `DATA_DIR/notifications.json`, stream over SSE, and are deduplicated by update key.
+- **Profiles can select a browser family.** The profile form exposes `Fury (Chromium)`, `Camoucat (Firefox)` and Android; existing Chromium profiles switch to Fury once its core is installed while keeping the same `userDataDir`, so cookies, localStorage and sessions carry over without a migration rewrite.
+- **Agent aura in the Web Panel viewer.** The `/ui` browser stream gets a CSS `conic-gradient` halo and status badge while an agent drives that profile, driven by `agent-activity` SSE events and decaying after four seconds after the last action. The desktop profiles list marks the active agent row the same way.
+- **Stealth hook shape parity.** Hook wrappers expose only native-shaped `length`/`name` properties (no constructible ordinary-function `prototype`/`arguments`/`caller`), keep DOMRectList method identities stable, and stand down the DOMRect hook when the kernel covers it.
+
 ## [0.6.91] - 2026-11-06
 
 ### Added — agent round layer borrowed from ego-lite: CSS-pixel screenshots, verified input, rich paste, per-domain knowledge

@@ -29,6 +29,17 @@ export interface AgentActivityEventData {
   route: string;
 }
 
+export interface NotificationStreamData {
+  id: string;
+  kind: string;
+  title: string;
+  body: string;
+  createdAt: number;
+  readAt?: number;
+  action?: { type: 'engine-install'; engineId: string; version: string };
+  link?: string;
+}
+
 export type StreamMessage =
   | { type: 'hello'; at: number }
   | { type: 'profile-status'; profileId: string; status: 'running' | 'closed' | 'error'; at: number }
@@ -38,7 +49,8 @@ export type StreamMessage =
    * cross — without the operator watching an empty cell and wondering.
    */
   | { type: 'proxy-geo'; proxyId: string; at: number }
-  | { type: 'agent-activity'; event: AgentActivityEventData };
+  | { type: 'agent-activity'; event: AgentActivityEventData }
+  | { type: 'notification'; notification: NotificationStreamData };
 export type StreamEvent = StreamMessage;
 
 export type StreamMessageHandler = (message: StreamEvent) => void;
@@ -129,6 +141,25 @@ export function parseStreamData(raw: string): StreamMessage | null {
           return { type: 'proxy-geo', proxyId: data.proxyId, at: data.at };
         }
         break;
+      case 'notification': {
+        const n = data.notification;
+        if (n && typeof n === 'object' && typeof n.id === 'string' && typeof n.title === 'string') {
+          return {
+            type: 'notification',
+            notification: {
+              id: n.id,
+              kind: typeof n.kind === 'string' ? n.kind : 'info',
+              title: n.title,
+              body: typeof n.body === 'string' ? n.body : '',
+              createdAt: typeof n.createdAt === 'number' ? n.createdAt : Date.now(),
+              readAt: typeof n.readAt === 'number' ? n.readAt : undefined,
+              action: n.action && typeof n.action === 'object' ? n.action : undefined,
+              link: typeof n.link === 'string' ? n.link : undefined,
+            },
+          };
+        }
+        break;
+      }
       case 'agent-activity': {
         const payload = data.event;
         if (payload && typeof payload === 'object' && typeof payload.summary === 'string' && typeof payload.kind === 'string') {

@@ -27,6 +27,7 @@ import { onAgentActivity } from './agentActivity';
 import { logger, initLogger, flushLogs } from './util/logger';
 import { McpService } from './mcpService';
 import { startSyncEngine, stopSyncEngine, requestSync } from './cloud/gdriveSync';
+import { startEngineUpdater } from './engines/engineManager';
 
 // ---------------------------------------------------------------------------
 // Single-instance lock: two service instances would race on the DB file.
@@ -518,6 +519,7 @@ export async function startService(): Promise<void> {
   // Script triggers (Sprint 4.3): scheduler tick + event hooks on status changes.
   startScheduler();
   onProfileStatusChange(onProfileStatusChanged);
+  startEngineUpdater();
 
   // Telegram bot (umbrella 2.8): construct singleton, bind commands and hooks.
   wireTelegramBot();
