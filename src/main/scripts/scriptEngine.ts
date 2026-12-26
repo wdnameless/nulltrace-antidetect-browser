@@ -31,7 +31,7 @@ import puppeteer from 'puppeteer-core';
 import { isUserInControl } from '../api/routes/handoff';
 import { captureSnapshot, buildCssClip, CSS_CLIP_PROBE, type CssClipGeometry } from '../automation/snapshot';
 import { resolveSelector } from '../automation/selectors';
-import { verifyFillOutcome, fillOutcomeAccepted, READ_FILLED_VALUE_FN, DISPATCH_PASTE_FN, type FillOutcome } from '../automation/fillVerify';
+import { verifyFillOutcome, fillOutcomeAccepted, READ_FILLED_VALUE_FN, INSERT_HTML_FN, type FillOutcome } from '../automation/fillVerify';
 import { learningsForUrl, listLearnings, addLearning, deleteLearning } from '../automation/learnings';
 import { motionSessions } from '../motion/session';
 import { getRunningWs } from '../launcher/chromium';
@@ -241,22 +241,11 @@ function sleepMs(ms: number): Promise<void> {
   return promise;
 }
 
-/** Reads the DISPATCH_PASTE_FN return value; unsupported on a malformed answer. */
-function readDispatchResult(resp: unknown): { supported: boolean; dispatched?: boolean; accepted?: boolean } {
-  if (!resp || typeof resp !== 'object') return { supported: false };
+/** True when an in-page editing command reported success. */
+function execCommandSucceeded(resp: unknown): boolean {
+  if (!resp || typeof resp !== 'object') return false;
   const envelope = resp as { result?: { value?: unknown } };
-  const value = envelope.result?.value;
-  if (!value || typeof value !== 'object') return { supported: false };
-  const out: { supported: boolean; dispatched?: boolean; accepted?: boolean } = { supported: false };
-  if ('supported' in value) out.supported = value.supported === true;
-  if ('dispatched' in value) out.dispatched = value.dispatched === true;
-  if ('accepted' in value) out.accepted = value.accepted === true;
-  return out;
-}
-
-/** A paste counts as delivered when the editor took the text (or app reshaped it). */
-function dispatchesAccepted(outcome: FillOutcome): boolean {
-  return fillOutcomeAccepted(outcome);
+  return envelope.result?.value === true;
 }
 
 /** Types `value` into the focused control, replacing its content. */
@@ -573,8 +562,10 @@ export async function handleRpcRequest(opcode: string, profileId: string, args?:
       const text = String(args?.text ?? args?.value ?? '');
       const html = typeof args?.opts?.html === 'string' ? args.opts.html : undefined;
 
-      // Resolve first: an @ref or CSS selector both land on a real node, and
-      // the paste event must be dispatched on the element that receives text.
+      // Resolve first: @ref and CSS both land on a real node. Insertion uses
+      // only trusted UA paths: execCommand for HTML (trusted input events) and
+      // CDP Input.insertText for plain text. No synthetic ClipboardEvent with
+      // isTrusted:false, and the operator's OS clipboard is never touched.
       const resolved = await resolveSelector(page, sel, profileId, label);
       if (!resolved || typeof resolved.backendNodeId !== 'number') {
         return { pasted: false, reason: 'selector-not-found' };
@@ -584,28 +575,29 @@ export async function handleRpcRequest(opcode: string, profileId: string, args?:
       const { session, objectId } = node;
       await session.send('DOM.focus', { objectId });
 
-      const response = await session.send('Runtime.callFunctionOn', {
-        functionDeclaration: DISPATCH_PASTE_FN,
-        objectId,
-        returnByValue: true,
-        arguments: [{ value: text }, { value: html ?? '' }],
-      });
-      const dispatched = readDispatchResult(response);
-      if (!dispatched.supported) {
-        return { pasted: false, reason: 'clipboard-events-unsupported' };
-      }
-
-      // Editors that ignore the event (no listener) fall back to an insert
-      // that bypasses the keyboard entirely — still no keyflood, still no OS clipboard.
       let fallbackUsed = false;
-      if (!dispatched.accepted) {
+      let inserted = false;
+      if (html && html.length > 0) {
+        const response = await session.send('Runtime.callFunctionOn', {
+          functionDeclaration: INSERT_HTML_FN,
+          objectId,
+          returnByValue: true,
+          arguments: [{ value: html }],
+        });
+        inserted = execCommandSucceeded(response);
+      }
+      if (!inserted) {
         if (typeof page.keyboard?.insertText === 'function') {
           await page.keyboard.insertText(text);
+          inserted = true;
+          if (html && html.length > 0) fallbackUsed = true;
+        } else if (typeof page.keyboard?.type === 'function') {
+          await page.keyboard.type(text);
+          inserted = true;
           fallbackUsed = true;
-        } else {
-          return { pasted: false, reason: 'paste-not-accepted' };
         }
       }
+      if (!inserted) return { pasted: false, reason: 'trusted-insert-unavailable' };
 
       // Verify with the same machinery fill uses, so a silent drop is visible.
       const outcome = await verifyFillOutcome(
@@ -616,7 +608,7 @@ export async function handleRpcRequest(opcode: string, profileId: string, args?:
         sleepMs
       );
       return {
-        pasted: dispatchesAccepted(outcome),
+        pasted: fillOutcomeAccepted(outcome),
         outcome,
         verified: outcome !== 'unverified',
         fallbackUsed,

@@ -60,8 +60,28 @@ const stage = path.join(stageParent, stageName);
 fs.rmSync(stageParent, { recursive: true, force: true });
 fs.mkdirSync(stage, { recursive: true });
 
-fs.cpSync(path.join(ROOT, 'dist'), path.join(stage, 'dist'), { recursive: true });
-fs.cpSync(path.join(ROOT, 'mcp', 'dist'), path.join(stage, 'mcp', 'dist'), { recursive: true });
+ fs.cpSync(path.join(ROOT, 'dist'), path.join(stage, 'dist'), { recursive: true });
+ fs.cpSync(path.join(ROOT, 'mcp', 'dist'), path.join(stage, 'mcp', 'dist'), { recursive: true });
+ // The macOS archive is a self-contained server on Apple Silicon arm64, not a
+ // host-native install. `copy:prod-deps` runs on the build host (Linux in CI,
+ // Windows locally) and can bring optional `.node` addons for that host; they
+ // cannot load in the arm64 Node runtime and are not required (ssh2 uses its
+ // pure-JS fallback). Strip them so the bundle has no foreign binaries.
+let removedNative = 0;
+function stripNativeAddons(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) stripNativeAddons(full);
+    else if (entry.isFile() && entry.name.endsWith('.node')) {
+      fs.rmSync(full, { force: true });
+      removedNative++;
+    }
+  }
+}
+stripNativeAddons(path.join(stage, 'dist', 'node_modules'));
+if (removedNative > 0) {
+  console.log(`[package-macos-web] stripped ${removedNative} host-native addon(s) from dist/node_modules`);
+}
 fs.copyFileSync(nodeSrc, path.join(stage, 'node'));
 fs.chmodSync(path.join(stage, 'node'), 0o755);
 

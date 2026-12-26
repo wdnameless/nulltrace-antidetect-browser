@@ -4,7 +4,13 @@ import MailComposer from 'nodemailer/lib/mail-composer';
 import { randomUUID } from 'crypto';
 import { getDb } from '../db';
 import type { Database } from '../db';
-import { revealAccountPassword, recordOutbox, appendMessage, ensureEmailTables } from './manager';
+import {
+  revealAccountPassword,
+  recordOutbox,
+  appendMessage,
+  ensureEmailTables,
+  type EmailAttachmentInput,
+} from './manager';
 
 export interface SendInput {
   to: string[];
@@ -15,6 +21,7 @@ export interface SendInput {
   html?: string;
   inReplyTo?: string;
   references?: string[];
+  attachments?: EmailAttachmentInput[];
 }
 
 export type MailTransportFactory = (options: unknown) => Transporter;
@@ -80,6 +87,15 @@ export async function sendMail(
   if (draft.inReplyTo) mailOptions.inReplyTo = draft.inReplyTo;
   if (draft.references && draft.references.length > 0) {
     mailOptions.references = draft.references;
+  }
+  if (draft.attachments && draft.attachments.length > 0) {
+    mailOptions.attachments = draft.attachments
+      .filter((a) => a && typeof a.filename === 'string' && typeof a.contentBase64 === 'string')
+      .map((a) => ({
+        filename: a.filename,
+        content: Buffer.from(a.contentBase64, 'base64'),
+        ...(a.contentType ? { contentType: a.contentType } : {}),
+      }));
   }
 
   // 4. Nodemailer transporter configuration

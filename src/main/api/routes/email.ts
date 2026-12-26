@@ -20,6 +20,11 @@ import {
   deleteDraft,
   listOutbox,
   bindProfile,
+  createFolder,
+  deleteFolder,
+  moveMessage,
+  deleteMessage,
+  markAllRead,
   CreateEmailAccountInput,
   UpdateEmailAccountInput,
 } from '../../email/manager';
@@ -42,6 +47,9 @@ function fail(res: Response, msg: string, code = -1, status?: number) {
 function handleRouteError(res: Response, err: unknown) {
   const message = err instanceof Error ? err.message : String(err);
   if (message.includes('Unknown profile_id')) {
+    return fail(res, message, 400, 400);
+  }
+  if (message.startsWith('Invalid ') || message.includes('must not contain') || message.includes('Cannot delete INBOX')) {
     return fail(res, message, 400, 400);
   }
   if (message.includes('not found')) {
@@ -81,6 +89,15 @@ const patchFlagsSchema = z.object({
   folder: z.string().optional(),
 });
 
+const attachmentSchema = z.object({
+  filename: z.string().trim().min(1).max(255),
+  contentType: z.string().trim().min(1).max(127).optional(),
+  contentBase64: z.string().min(1),
+});
+const attachmentsSchema = z.array(attachmentSchema).max(20).optional();
+const folderBodySchema = z.object({ name: z.string().trim().min(1).max(255) });
+const moveMessageSchema = z.object({ to: z.string().trim().min(1).max(255) });
+
 const sendMailSchema = z.object({
   to: z.union([z.array(z.string().min(1)).min(1), z.string().min(1)]),
   cc: z.union([z.array(z.string()), z.string()]).optional(),
@@ -90,6 +107,7 @@ const sendMailSchema = z.object({
   html: z.string().optional(),
   inReplyTo: z.string().optional(),
   references: z.union([z.array(z.string()), z.string()]).optional(),
+  attachments: attachmentsSchema,
 });
 
 const draftSchema = z.object({
@@ -105,6 +123,7 @@ const draftSchema = z.object({
   body_html: z.string().optional(),
   inReplyTo: z.string().optional(),
   in_reply_to: z.string().optional(),
+  attachments: attachmentsSchema,
 });
 
 // 1. Account CRUD
@@ -237,6 +256,28 @@ router.get('/accounts/:id/folders', async (req: Request, res: Response) => {
   }
 });
 
+router.post('/accounts/:id/folders', async (req: Request, res: Response) => {
+  const parsed = folderBodySchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return fail(res, parsed.error.issues[0]?.message ?? 'Invalid folder name', 400, 400);
+  }
+  try {
+    await createFolder(getDb(), req.params.id, parsed.data.name);
+    return ok(res, { created: true, name: parsed.data.name });
+  } catch (err: unknown) {
+    return handleRouteError(res, err);
+  }
+});
+
+router.delete('/accounts/:id/folders/:folder', async (req: Request, res: Response) => {
+  try {
+    await deleteFolder(getDb(), req.params.id, req.params.folder);
+    return ok(res, { deleted: true, name: req.params.folder });
+  } catch (err: unknown) {
+    return handleRouteError(res, err);
+  }
+});
+
 router.get('/accounts/:id/folders/:folder/messages', async (req: Request, res: Response) => {
   try {
     const query = typeof req.query.q === 'string' && req.query.q.trim() ? req.query.q.trim() : undefined;
@@ -260,6 +301,37 @@ router.get('/accounts/:id/folders/:folder/messages/:uid', async (req: Request, r
 });
 
 // Message Flags
+router.post('/accounts/:id/folders/:folder/mark-all-read', async (req: Request, res: Response) => {
+  try {
+    await markAllRead(getDb(), req.params.id, req.params.folder);
+    return ok(res, { success: true });
+  } catch (err: unknown) {
+    return handleRouteError(res, err);
+  }
+});
+
+router.post('/accounts/:id/folders/:folder/messages/:uid/move', async (req: Request, res: Response) => {
+  const parsed = moveMessageSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return fail(res, parsed.error.issues[0]?.message ?? 'Invalid move target', 400, 400);
+  }
+  try {
+    await moveMessage(getDb(), req.params.id, req.params.folder, req.params.uid, parsed.data.to);
+    return ok(res, { moved: true, to: parsed.data.to });
+  } catch (err: unknown) {
+    return handleRouteError(res, err);
+  }
+});
+
+router.delete('/accounts/:id/folders/:folder/messages/:uid', async (req: Request, res: Response) => {
+  try {
+    await deleteMessage(getDb(), req.params.id, req.params.folder, req.params.uid);
+    return ok(res, { deleted: true });
+  } catch (err: unknown) {
+    return handleRouteError(res, err);
+  }
+});
+
 router.patch('/accounts/:id/messages/:uid/flags', async (req: Request, res: Response) => {
   const parsed = patchFlagsSchema.safeParse(req.body || {});
   if (!parsed.success) {
@@ -303,6 +375,7 @@ router.post('/accounts/:id/send', async (req: Request, res: Response) => {
       html: parsed.data.html,
       inReplyTo: parsed.data.inReplyTo,
       references: refList,
+      attachments: parsed.data.attachments,
     });
     return ok(res, result);
   } catch (err: unknown) {

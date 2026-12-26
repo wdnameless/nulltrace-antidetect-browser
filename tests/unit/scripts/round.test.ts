@@ -684,17 +684,18 @@ describe('Z2 Round Worker Facades & Flow Execution (tasks.md §2.1, §2.4)', () 
     expect(outcome.result).toMatchObject({ filled: true, typed: true, verified: false });
   }, 15000);
 
-  it('paste takes the editor paste path, verifies the text, and never touches the OS clipboard', async () => {
+  it('paste uses trusted execCommand insertion for HTML and never touches the OS clipboard', async () => {
     const env = createMockBrowserEnv({ axNodes: textboxAxNodes(94) });
-    let pasteArgs: unknown[] = [];
+    let htmlArg: unknown;
     const send = env.cdpSession.send;
     env.cdpSession.send = async (method: string, params?: Record<string, unknown>) => {
       if (method === 'Runtime.callFunctionOn') {
         env.cdpCalls.push({ method, params });
         const decl = String(params?.functionDeclaration ?? '');
-        if (decl.includes('dispatchPaste')) {
-          pasteArgs = Array.isArray(params?.arguments) ? params.arguments : [];
-          return { result: { value: { supported: true, dispatched: true, accepted: true } } };
+        if (decl.includes('insertTrustedHtml')) {
+          const args = Array.isArray(params?.arguments) ? params.arguments : [];
+          htmlArg = (args[0] as { value?: unknown } | undefined)?.value;
+          return { result: { value: true } };
         }
         // Verification read: the editor committed the pasted text.
         return { result: { value: { actual: 'name\tstatus', type: '' } } };
@@ -713,23 +714,19 @@ describe('Z2 Round Worker Facades & Flow Execution (tasks.md §2.1, §2.4)', () 
 
     expect(outcome.ok).toBe(true);
     expect(outcome.result).toMatchObject({ pasted: true, outcome: 'exact', verified: true, fallbackUsed: false });
-    // The event carries both representations, not a keystroke stream.
-    expect(pasteArgs).toEqual([
-      { value: 'name\tstatus' },
-      { value: '<table><tr><td>Name</td><td>Status</td></tr></table>' },
-    ]);
+    expect(htmlArg).toBe('<table><tr><td>Name</td><td>Status</td></tr></table>');
+    // No synthetic ClipboardEvent (isTrusted:false) and no key stream.
     expect(env.events.filter((e) => e.startsWith('key.'))).toEqual([]);
   }, 15000);
 
-  it('paste falls back to insertText when the page has no paste listener', async () => {
+  it('paste falls back to trusted insertText when execCommand refuses HTML', async () => {
     const env = createMockBrowserEnv({ axNodes: textboxAxNodes(95) });
     const send = env.cdpSession.send;
     env.cdpSession.send = async (method: string, params?: Record<string, unknown>) => {
       if (method === 'Runtime.callFunctionOn') {
         env.cdpCalls.push({ method, params });
-        if (String(params?.functionDeclaration ?? '').includes('dispatchPaste')) {
-          // No listener consumed the event.
-          return { result: { value: { supported: true, dispatched: true, accepted: false } } };
+        if (String(params?.functionDeclaration ?? '').includes('insertTrustedHtml')) {
+          return { result: { value: false } };
         }
         return { result: { value: { actual: 'plain', type: '' } } };
       }
@@ -741,7 +738,7 @@ describe('Z2 Round Worker Facades & Flow Execution (tasks.md §2.1, §2.4)', () 
       profileId,
       `
       await app.browser.snapshot();
-      return await app.browser.paste('@1', 'plain');
+      return await app.browser.paste('@1', 'plain', { html: '<b>plain</b>' });
       `
     );
 
@@ -756,8 +753,8 @@ describe('Z2 Round Worker Facades & Flow Execution (tasks.md §2.1, §2.4)', () 
     env.cdpSession.send = async (method: string, params?: Record<string, unknown>) => {
       if (method === 'Runtime.callFunctionOn') {
         env.cdpCalls.push({ method, params });
-        if (String(params?.functionDeclaration ?? '').includes('dispatchPaste')) {
-          return { result: { value: { supported: true, dispatched: true, accepted: true } } };
+        if (String(params?.functionDeclaration ?? '').includes('insertTrustedHtml')) {
+          return { result: { value: true } };
         }
         return { result: { value: { actual: '', type: '' } } };
       }

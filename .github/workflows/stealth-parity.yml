@@ -25,6 +25,7 @@ on:
       - 'src/main/launcher/chromium.ts'
       - 'src/main/fingerprints/**'
       - 'scripts/probe-stealth-contexts.mjs'
+      - 'scripts/probe-stealth-tells.mjs'
       - '.github/workflows/stealth-parity.yml'
   pull_request:
     paths: *stealth-paths
@@ -68,6 +69,12 @@ jobs:
       # softened into a warning.
       - name: Compare main thread against a Web Worker
         run: node scripts/probe-stealth-contexts.mjs 2023
+
+      # Structural parity against the same kernel without the JS layer: descriptors,
+      # Function.prototype.toString (including a fresh iframe realm), receiver brand
+      # checks, and the shape of spoofed WebIDL objects must be indistinguishable.
+      - name: Compare JS stealth surfaces against stock Chromium
+        run: node scripts/probe-stealth-tells.mjs
 
       # Proves the gate can still go red. If the simulation ever stops
       # reproducing the old divergence, the assertion above has stopped

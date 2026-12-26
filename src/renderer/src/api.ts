@@ -607,6 +607,19 @@ export interface EmailFolder {
   unread: number;
 }
 
+export interface EmailAttachmentInput {
+  filename: string;
+  contentType?: string;
+  contentBase64: string;
+}
+
+export interface EmailAttachment {
+  filename: string;
+  contentType: string;
+  size: number;
+  contentBase64: string;
+}
+
 export interface EmailMessageSummary {
   uid: string;
   subject: string;
@@ -617,6 +630,9 @@ export interface EmailMessageSummary {
   flagged?: boolean;
   answered?: boolean;
   messageId?: string;
+  to?: string[];
+  cc?: string[];
+  inReplyTo?: string;
 }
 
 export interface EmailMessageDetail extends EmailMessageSummary {
@@ -625,6 +641,8 @@ export interface EmailMessageDetail extends EmailMessageSummary {
   body: string;
   text?: string;
   html?: string;
+  attachments?: EmailAttachment[];
+  references?: string[];
   folder?: string;
   cached?: boolean;
   /** Why the live fetch failed, when the body came from the cache instead. */
@@ -646,6 +664,7 @@ export interface EmailDraft {
   body_html?: string | null;
   inReplyTo?: string | null;
   in_reply_to?: string | null;
+  attachments?: EmailAttachmentInput[];
   updatedAt?: number;
   updated_at?: number;
 }
@@ -663,6 +682,7 @@ export interface EmailDraftInput {
   body_html?: string;
   inReplyTo?: string;
   in_reply_to?: string;
+  attachments?: EmailAttachmentInput[];
 }
 
 export interface EmailOutboxItem {
@@ -689,6 +709,7 @@ export interface SendEmailInput {
   html?: string;
   inReplyTo?: string;
   references?: string[] | string;
+  attachments?: EmailAttachmentInput[];
 }
 
 export interface McpStatus {
@@ -904,27 +925,7 @@ export const api = {
     request<{ name: string; content: string }>(
       `/api/v1/logs/get?name=${encodeURIComponent(name)}&tail=${tail}`
     ),
-  kernelInfo: () => request<{ installed: string | null }>('/api/v1/kernel/info'),
-  /** Install progress for the one-time kernel download (~425 MB, SHA-256 verified). */
-  kernelStatus: () =>
-    request<{
-      status: 'idle' | 'downloading' | 'verifying' | 'done' | 'error';
-      received: number;
-      total: number;
-      error?: string;
-      installed: string | null;
-      pinned: string;
-      installing: boolean;
-    }>('/api/v1/kernel/status'),
-  /** Download and verify the kernel. Idempotent; joins an in-flight download. */
-  kernelInstall: () =>
-    request<{ ok: boolean; installed: string | null; alreadyInstalled?: boolean }>('/api/v1/kernel/install', {
-      method: 'POST',
-    }),
-  kernelCheckUpdate: () =>
-    request<{ installed: string | null; latest: string | null; updateAvailable: boolean; releaseUrl?: string; error?: string }>(
-      '/api/v1/kernel/check-update'
-    ),
+
   engines: () =>
     request<{ engines: EngineStatus[] }>('/api/v1/engines'),
   engineCheck: () =>
@@ -1605,6 +1606,21 @@ export const api = {
     }),
   emailFoldersList: (accountId: string) =>
     request<EmailFolder[]>(`/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders`),
+  emailFolderCreate: (accountId: string, name: string) =>
+    request<{ created: boolean; name: string }>(
+      `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders`,
+      { method: 'POST', body: JSON.stringify({ name }) }
+    ),
+  emailFolderDelete: (accountId: string, folder: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders/${encodeURIComponent(folder)}`,
+      { method: 'DELETE' }
+    ),
+  emailFolderMarkAllRead: (accountId: string, folder: string) =>
+    request<{ success: boolean }>(
+      `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders/${encodeURIComponent(folder)}/mark-all-read`,
+      { method: 'POST' }
+    ),
   emailMessagesList: (
     accountId: string,
     folder = 'INBOX',
@@ -1621,6 +1637,16 @@ export const api = {
   emailMessageRead: (accountId: string, folder: string, uid: string) =>
     request<EmailMessageDetail>(
       `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders/${encodeURIComponent(folder)}/messages/${encodeURIComponent(uid)}`
+    ),
+  emailMessageMove: (accountId: string, folder: string, uid: string, to: string) =>
+    request<{ moved: boolean; to: string }>(
+      `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders/${encodeURIComponent(folder)}/messages/${encodeURIComponent(uid)}/move`,
+      { method: 'POST', body: JSON.stringify({ to }) }
+    ),
+  emailMessageDelete: (accountId: string, folder: string, uid: string) =>
+    request<{ deleted: boolean }>(
+      `/api/v1/email/accounts/${encodeURIComponent(accountId)}/folders/${encodeURIComponent(folder)}/messages/${encodeURIComponent(uid)}`,
+      { method: 'DELETE' }
     ),
   emailSetFlags: (
     accountId: string,

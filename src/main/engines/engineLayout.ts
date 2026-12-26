@@ -7,6 +7,9 @@ import * as path from 'path';
 export type EngineId = 'fury' | 'camoucat';
 export type EngineFamily = 'chromium' | 'firefox';
 
+/** Chromium major version Fury's schema-v1 persona advertises. */
+export const FURY_CHROME_MAJOR = 159;
+
 export interface EngineDefinition {
   id: EngineId;
   label: string;

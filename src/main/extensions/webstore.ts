@@ -2,8 +2,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import AdmZip from 'adm-zip';
-import { EXTENSIONS_DIR } from '../config';
-import { getInstalledKernelVersion } from '../util/kernelUpdate';
+import { CHROMIUM_DIR, EXTENSIONS_DIR } from '../config';
+import { FURY_CHROME_MAJOR, getLatestInstalledEngine } from '../engines/engineLayout';
 import { importExtension, registerExtensionDir, listExtensions, ExtensionRow } from './extensionManager';
 
 export type NormalizedInput = { kind: 'id'; id: string } | { kind: 'path'; path: string };
@@ -122,13 +122,11 @@ export const resetFetchCrxTransport = () => {
  */
 export function getEngineMajorVersion(): string {
   try {
-    const installed = getInstalledKernelVersion();
-    if (installed) {
-      const match = installed.match(/^(\d+)/);
-      if (match) return match[1];
+    if (getLatestInstalledEngine(CHROMIUM_DIR, 'fury')) {
+      return String(FURY_CHROME_MAJOR);
     }
   } catch {
-    // Fallback if config/kernel not initialized
+    // Fallback if config/engine layout is not initialized
   }
   return '130'; // Realistic default Chromium major
 }

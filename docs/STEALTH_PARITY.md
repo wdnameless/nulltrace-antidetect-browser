@@ -89,6 +89,36 @@ JS-слой работает как раньше. Проверяется фла�
 | 4242 | **0/8** | 3587816648 (уникален) |
 | 777 | **0/8** | 3525610894 (уникален) |
 
+## Структурные телы JS-слоя: измерено и закрыто (2026-12-26)
+
+`node scripts/probe-stealth-tells.mjs` запускает одно и то же ядро дважды — без JS-слоя и с
+ним — и сравнивает то, что антифрод читает в две строки: дескрипторы свойств,
+`name`/`length`/own-свойства/`[[Prototype]]`/исходник `Function.prototype.toString`,
+конструктивность, brand-check на чужом `this`, `toString` из свежего iframe-realm и форму
+возвращаемых WebIDL-объектов. Скрипт входит в CI-гейт `stealth-parity.yml`; значения
+fingerprint (голоса, устройства) не сравниваются — только структура и поведение.
+
+Закрыто по результатам замера:
+
+- **brand-check методов**: вместо `instanceof` используется нативный accessor-getter
+  интерфейса (или чистый метод вроде `GPU.getPreferredCanvasFormat`). Синхронные методы
+  бросают `TypeError` синхронно, async-методы возвращают rejected Promise с нативным
+  сообщением `Failed to execute '<method>' on '<Interface>': Illegal invocation`.
+- **`toString` в свежем iframe-realm**: реальм синхронно получает именованный `toString` до
+  того, как страница успеет вызвать его на Proxy-обёртках: при чтении `contentWindow` /
+  `contentDocument.defaultView` и при вставке iframe в DOM (`appendChild`, `insertBefore`,
+  `append`, `prepend`, `innerHTML`, ... — чтобы закрыть и путь `window.frames[i]`). Без этого
+  V8 отдавал для Proxy анонимное `function () { [native code] }` вместо
+  `function getImageData() { ... }`.
+- **виртуальные WebIDL-объекты** (`NavigatorUAData`, `BatteryManager`, `MediaDeviceInfo`,
+  `SpeechSynthesisVoice`): значения лежат в WeakMap, нативные prototype-getter-ы отдают их;
+  `Object.getOwnPropertyNames(obj)` пуст, prototype/tag/`instanceof` совпадают с движком.
+- **отсутствующие API не создаются**: `hookInstanceMethod` больше не патчит метод, которого
+  нет в цепочке прототипов.
+
+Замер после правок: `OK: no structural tells`. Остаточные различия — только значения
+(число голосов/устройств), что и является целью подмены.
+
 ## Что осталось незакрытым
 
 - **`maxTouchPoints`**: страница отдаёт `0`, воркер — `undefined`. Это не утечка:

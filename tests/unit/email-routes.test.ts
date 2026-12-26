@@ -104,6 +104,12 @@ describe('REST /api/v1/email routes', () => {
             } else if (cmd === 'SELECT') {
               write('* 1 EXISTS\r\n');
               write(`${tag} OK [READ-WRITE] SELECT completed\r\n`);
+            } else if (cmd === 'CREATE' || cmd === 'DELETE' || cmd === 'EXPUNGE') {
+              write(`${tag} OK ${cmd} completed\r\n`);
+            } else if (parts[1] === 'UID' && parts[2] === 'MOVE') {
+              write(`${tag} NO MOVE unsupported\r\n`);
+            } else if (parts[1] === 'UID' && parts[2] === 'COPY') {
+              write(`${tag} OK COPY completed\r\n`);
             } else if (parts[1] === 'UID' && parts[2] === 'SEARCH') {
               write('* SEARCH 101\r\n');
               write(`${tag} OK SEARCH completed\r\n`);
@@ -498,6 +504,125 @@ describe('REST /api/v1/email routes', () => {
     // 5. Unknown account -> 404
     const unknownList = await call('get', '/api/v1/email/accounts/ghost-acc/drafts');
     expect(unknownList.status).toBe(404);
+  });
+
+  it('R02/R03: folder and message management routes', async () => {
+    const db = getDb();
+    const acc = await createAccount(db, {
+      email: 'manage@x.io',
+      host: '127.0.0.1',
+      port: fakeImapPort,
+      username: 'manage@x.io',
+      password: 'pw',
+    });
+
+    // Create folder
+    const createRes = await call<{ created: boolean; name: string }>(
+      'post',
+      `/api/v1/email/accounts/${acc.id}/folders`,
+      { name: 'Archive' }
+    );
+    expect(createRes.status).toBe(200);
+    expect(createRes.body.code).toBe(0);
+    expect(seenCommands.join('\n')).toMatch(/CREATE "Archive"/);
+
+    // Validation: empty name -> 400; CR/LF -> 400 without any wire command
+    const emptyName = await call('post', `/api/v1/email/accounts/${acc.id}/folders`, { name: '' });
+    expect(emptyName.status).toBe(400);
+    const beforeInjection = seenCommands.length;
+    const injected = await call('post', `/api/v1/email/accounts/${acc.id}/folders`, {
+      name: 'Bad\r\nA1 DELETE "INBOX"',
+    });
+    expect(injected.status).toBe(400);
+    expect(seenCommands.slice(beforeInjection).join('\n')).not.toMatch(/DELETE/);
+
+    // INBOX cannot be deleted
+    const deleteInbox = await call('delete', `/api/v1/email/accounts/${acc.id}/folders/INBOX`);
+    expect(deleteInbox.status).toBe(400);
+
+    // Mark all read
+    const markRes = await call('post', `/api/v1/email/accounts/${acc.id}/folders/INBOX/mark-all-read`);
+    expect(markRes.status).toBe(200);
+    expect(markRes.body.code).toBe(0);
+    expect(seenCommands.join('\n')).toMatch(/UID STORE 1:\* \+FLAGS \(\\Seen\)/);
+
+    // Move message (UID MOVE refused by fake server -> COPY + STORE \Deleted + EXPUNGE)
+    const moveRes = await call('post', `/api/v1/email/accounts/${acc.id}/folders/INBOX/messages/101/move`, {
+      to: 'Archive',
+    });
+    expect(moveRes.status).toBe(200);
+    expect(moveRes.body.code).toBe(0);
+    const moveLog = seenCommands.join('\n');
+    expect(moveLog).toMatch(/UID MOVE 101 "Archive"/);
+    expect(moveLog).toMatch(/UID COPY 101 "Archive"/);
+    expect(moveLog).toMatch(/UID STORE 101 \+FLAGS \(\\Deleted\)/);
+    expect(moveLog).toMatch(/\bEXPUNGE\b/);
+
+    // Delete message
+    const deleteRes = await call('delete', `/api/v1/email/accounts/${acc.id}/folders/INBOX/messages/101`);
+    expect(deleteRes.status).toBe(200);
+    expect(deleteRes.body.code).toBe(0);
+    expect(seenCommands.join('\n')).toMatch(/UID STORE 101 \+FLAGS \(\\Deleted\)/);
+
+    // Delete custom folder
+    const deleteFolderRes = await call('delete', `/api/v1/email/accounts/${acc.id}/folders/Archive`);
+    expect(deleteFolderRes.status).toBe(200);
+    expect(seenCommands.join('\n')).toMatch(/DELETE "Archive"/);
+  });
+
+  it('R02: attachments on send and drafts with Zod validation', async () => {
+    const db = getDb();
+    const acc = await createAccount(db, {
+      email: 'attach@x.io',
+      host: '127.0.0.1',
+      port: fakeImapPort,
+      username: 'attach@x.io',
+      password: 'pw',
+      smtp_host: '127.0.0.1',
+    });
+    let sentOptions: Record<string, unknown> = {};
+    const mockTransport: MailTransportFactory = (() => ({
+      sendMail: async (opts: Record<string, unknown>) => {
+        sentOptions = opts;
+        return { messageId: '<att@x.io>' };
+      },
+    })) as unknown as MailTransportFactory;
+    setMailTransportFactory(mockTransport);
+
+    // Invalid attachment (missing contentBase64) -> 400
+    const badSend = await call('post', `/api/v1/email/accounts/${acc.id}/send`, {
+      to: ['dest@x.io'],
+      subject: 'Bad attachment',
+      attachments: [{ filename: 'a.txt' }],
+    });
+    expect(badSend.status).toBe(400);
+
+    // Valid attachment reaches nodemailer as a Buffer
+    const sendRes = await call('post', `/api/v1/email/accounts/${acc.id}/send`, {
+      to: ['dest@x.io'],
+      subject: 'With attachment',
+      text: 'body',
+      attachments: [{ filename: 'a.txt', contentType: 'text/plain', contentBase64: 'aGVsbG8=' }],
+    });
+    expect(sendRes.status).toBe(200);
+    const attachments = sentOptions.attachments as Array<{ filename: string; contentType?: string; content: Buffer }>;
+    expect(attachments).toHaveLength(1);
+    expect(attachments[0].filename).toBe('a.txt');
+    expect(attachments[0].contentType).toBe('text/plain');
+    expect(attachments[0].content.toString('utf8')).toBe('hello');
+
+    // Draft attachments round-trip through the REST envelope
+    const draftRes = await call<{ attachments?: Array<{ filename: string }> }>(
+      'post',
+      `/api/v1/email/accounts/${acc.id}/drafts`,
+      {
+        to: ['dest@x.io'],
+        subject: 'Draft file',
+        attachments: [{ filename: 'b.txt', contentType: 'text/plain', contentBase64: 'd29ybGQ=' }],
+      }
+    );
+    expect(draftRes.status).toBe(200);
+    expect(draftRes.body.data.attachments?.[0]?.filename).toBe('b.txt');
   });
 
   it('R07: preserves legacy endpoints byte-compatibility', async () => {

@@ -36,27 +36,19 @@ export const READ_FILLED_VALUE_FN = `function readFilledValue() {
 }`;
 
 /**
- * Dispatches a clipboard-shaped `paste` event on the target node with a real
- * DataTransfer, so rich-text editors (ProseMirror, Quill, Slate, Lexical) take
- * the value through their own paste pipeline.
- *
- * Why not the OS clipboard: it is a single user resource, and a crashed host
- * leaves the operator's clipboard clobbered. A synthetic event borrows nothing
- * to restore and inserts nothing at the OS level, so it leaves no fingerprint.
+ * Inserts rich HTML into the focused editable through the user-agent's own
+ * editing command. A synthetic `new ClipboardEvent('paste')` carries
+ * `isTrusted: false` and is a direct automation tell; execCommand runs in the
+ * browser process and emits trusted input events, so rich editors receive the
+ * insertion while the page cannot detect a forged event.
  */
-export const DISPATCH_PASTE_FN = `function dispatchPaste(text, html) {
-  const target = this;
-  if (!target) return { error: "no target" };
-  const view = target.ownerDocument && target.ownerDocument.defaultView;
-  if (!view || typeof view.DataTransfer !== "function" || typeof view.ClipboardEvent !== "function") {
-    return { supported: false };
+export const INSERT_HTML_FN = `function insertTrustedHtml(html) {
+  try {
+    if (typeof document === "undefined" || typeof document.execCommand !== "function") return false;
+    return document.execCommand("insertHTML", false, String(html)) === true;
+  } catch (e) {
+    return false;
   }
-  const dt = new view.DataTransfer();
-  dt.setData("text/plain", String(text));
-  if (typeof html === "string" && html.length > 0) dt.setData("text/html", html);
-  const event = new view.ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
-  const dispatched = target.dispatchEvent(event);
-  return { supported: true, dispatched: dispatched, accepted: event.defaultPrevented || !dispatched };
 }`;
 
 function normalize(text: string): string {

@@ -74,6 +74,19 @@ export interface UpdateEmailAccountInput {
   profile_id?: string | null;
 }
 
+export interface EmailAttachmentInput {
+  filename: string;
+  contentType?: string;
+  contentBase64: string;
+}
+
+export interface EmailAttachment {
+  filename: string;
+  contentType: string;
+  size: number;
+  contentBase64: string;
+}
+
 export interface EmailMessageSummary {
   uid: string;
   subject: string;
@@ -85,6 +98,11 @@ export interface EmailMessageSummary {
   answered?: boolean;
   /** RFC 5322 Message-ID from ENVELOPE slot 9 — the threading identity (NOT the IMAP UID). */
   messageId?: string;
+  /** ENVELOPE To/Cc recipients (used by Reply all). */
+  to?: string[];
+  cc?: string[];
+  /** RFC 5322 In-Reply-To from ENVELOPE slot 8, when present. */
+  inReplyTo?: string;
 }
 
 export interface EmailMessageDetail extends EmailMessageSummary {
@@ -93,9 +111,31 @@ export interface EmailMessageDetail extends EmailMessageSummary {
   body: string;
   text?: string;
   html?: string;
+  attachments?: EmailAttachment[];
+  references?: string[];
+  folder?: string;
   cached?: boolean;
   /** Why the live fetch failed, when the body came from the cache instead. */
   error?: string;
+}
+
+export interface ExtractedMime {
+  text: string;
+  html?: string;
+  attachments?: EmailAttachment[];
+  headers?: {
+    to?: string[];
+    cc?: string[];
+    inReplyTo?: string;
+    references?: string[];
+    messageId?: string;
+  };
+}
+
+export interface MimeAccumulator {
+  text?: string;
+  html?: string;
+  attachments: EmailAttachment[];
 }
 
 export interface InboxResult {
@@ -124,6 +164,7 @@ export interface DraftInput {
   body_html?: string;
   inReplyTo?: string;
   in_reply_to?: string;
+  attachments?: EmailAttachmentInput[];
 }
 
 // Draft/OutboxRow carry both camelCase and snake_case on purpose: MCP/SDK/UI
@@ -144,6 +185,7 @@ export interface Draft {
   body_html: string | null;
   inReplyTo: string | null;
   in_reply_to: string | null;
+  attachments: EmailAttachmentInput[];
   updatedAt: number;
   updated_at: number;
 }
@@ -205,6 +247,9 @@ export function ensureEmailTables(db?: Database): void {
       folder     TEXT DEFAULT 'INBOX',
       flags      TEXT,
       message_id TEXT,
+      to_addrs   TEXT,
+      cc_addrs   TEXT,
+      in_reply_to TEXT,
       UNIQUE(account_id, folder, uid)
     );
 
@@ -233,6 +278,7 @@ export function ensureEmailTables(db?: Database): void {
       body_text    TEXT,
       body_html    TEXT,
       in_reply_to  TEXT,
+      attachments  TEXT,
       updated_at   INTEGER NOT NULL
     );
 
@@ -254,6 +300,13 @@ export function ensureEmailTables(db?: Database): void {
     if (!cacheColNames.has('folder')) d.exec("ALTER TABLE email_messages_cache ADD COLUMN folder TEXT DEFAULT 'INBOX'");
     if (!cacheColNames.has('flags')) d.exec('ALTER TABLE email_messages_cache ADD COLUMN flags TEXT');
     if (!cacheColNames.has('message_id')) d.exec('ALTER TABLE email_messages_cache ADD COLUMN message_id TEXT');
+    if (!cacheColNames.has('to_addrs')) d.exec('ALTER TABLE email_messages_cache ADD COLUMN to_addrs TEXT');
+    if (!cacheColNames.has('cc_addrs')) d.exec('ALTER TABLE email_messages_cache ADD COLUMN cc_addrs TEXT');
+    if (!cacheColNames.has('in_reply_to')) d.exec('ALTER TABLE email_messages_cache ADD COLUMN in_reply_to TEXT');
+    const draftCols = d.prepare('PRAGMA table_info(email_drafts)').all() as Array<{ name: string }>;
+    if (!draftCols.some((c) => c.name === 'attachments')) {
+      d.exec('ALTER TABLE email_drafts ADD COLUMN attachments TEXT');
+    }
     // P1: UIDs are folder-scoped per RFC 3501 — the old UNIQUE(account_id, uid) let Sent
     // overwrite INBOX rows on conflict. Rebuild the table once under the new key.
     // Cache-only table: contents are re-fetchable, so drop-and-recreate is safe.
@@ -273,6 +326,9 @@ export function ensureEmailTables(db?: Database): void {
           folder     TEXT DEFAULT 'INBOX',
           flags      TEXT,
           message_id TEXT,
+          to_addrs   TEXT,
+          cc_addrs   TEXT,
+          in_reply_to TEXT,
           UNIQUE(account_id, folder, uid)
         );
         CREATE INDEX IF NOT EXISTS idx_email_cache_account ON email_messages_cache(account_id);
@@ -330,6 +386,36 @@ function toMasked(row: Record<string, unknown>): EmailAccountMasked {
   };
 }
 
+function parseAttachmentsJson(value: unknown): EmailAttachmentInput[] {
+  if (!value) return [];
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((a): a is Record<string, unknown> => Boolean(a) && typeof a === 'object')
+      .filter((a) => typeof a.filename === 'string' && typeof a.contentBase64 === 'string')
+      .map((a) => ({
+        filename: String(a.filename),
+        contentType: typeof a.contentType === 'string' ? a.contentType : undefined,
+        contentBase64: String(a.contentBase64),
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function serializeAttachments(value: EmailAttachmentInput[] | undefined): string | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const clean = value
+    .filter((a) => a && typeof a.filename === 'string' && typeof a.contentBase64 === 'string')
+    .map((a) => ({
+      filename: a.filename,
+      contentType: typeof a.contentType === 'string' ? a.contentType : undefined,
+      contentBase64: a.contentBase64,
+    }));
+  return clean.length > 0 ? JSON.stringify(clean) : null;
+}
+
 function toDraft(row: Record<string, unknown>): Draft {
   const toAddrs = String(row.to_addrs || '');
   const toList = parseAddrs(toAddrs);
@@ -352,6 +438,7 @@ function toDraft(row: Record<string, unknown>): Draft {
     body_html: bodyHtml,
     inReplyTo,
     in_reply_to: inReplyTo,
+    attachments: parseAttachmentsJson(row.attachments),
     updatedAt,
     updated_at: updatedAt,
   };
@@ -582,6 +669,7 @@ export async function saveDraft(
   const bodyText = draft.bodyText ?? draft.body_text ?? null;
   const bodyHtml = draft.bodyHtml ?? draft.body_html ?? null;
   const inReplyTo = draft.inReplyTo ?? draft.in_reply_to ?? null;
+  const attachments = serializeAttachments(draft.attachments);
 
   const existing = db.prepare('SELECT id, account_id FROM email_drafts WHERE id = ?').get(id) as
     | { id: string; account_id: string }
@@ -594,14 +682,14 @@ export async function saveDraft(
   if (existing) {
     db.prepare(`
       UPDATE email_drafts
-      SET to_addrs = ?, cc = ?, bcc = ?, subject = ?, body_text = ?, body_html = ?, in_reply_to = ?, updated_at = ?
+      SET to_addrs = ?, cc = ?, bcc = ?, subject = ?, body_text = ?, body_html = ?, in_reply_to = ?, attachments = ?, updated_at = ?
       WHERE id = ? AND account_id = ?
-    `).run(toAddrs, cc, bcc, subject, bodyText, bodyHtml, inReplyTo, now, id, accountId);
+    `).run(toAddrs, cc, bcc, subject, bodyText, bodyHtml, inReplyTo, attachments, now, id, accountId);
   } else {
     db.prepare(`
-      INSERT INTO email_drafts (id, account_id, to_addrs, cc, bcc, subject, body_text, body_html, in_reply_to, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, accountId, toAddrs, cc, bcc, subject, bodyText, bodyHtml, inReplyTo, now);
+      INSERT INTO email_drafts (id, account_id, to_addrs, cc, bcc, subject, body_text, body_html, in_reply_to, attachments, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, accountId, toAddrs, cc, bcc, subject, bodyText, bodyHtml, inReplyTo, attachments, now);
   }
 
   const row = db.prepare('SELECT * FROM email_drafts WHERE id = ? AND account_id = ?').get(id, accountId) as Record<string, unknown>;
@@ -781,76 +869,156 @@ function stripHtml(html: string): string {
     .trim();
 }
 
-function decodeTransferEncoding(content: string, enc: string): string {
+function decodeTransferBuffer(content: string, enc: string): Buffer {
   const normalized = enc.toLowerCase().trim();
   if (normalized === 'base64') {
-    try {
-      return Buffer.from(content.replace(/\s+/g, ''), 'base64').toString('utf8');
-    } catch {
-      return content;
-    }
+    return Buffer.from(content.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64');
   }
   if (normalized === 'quoted-printable') {
     const noSoftBreaks = content.replace(/=\r?\n/g, '');
     const bytes: number[] = [];
     for (let i = 0; i < noSoftBreaks.length; i++) {
-      if (noSoftBreaks[i] === '=' && /[0-9A-Fa-f]{2}/.test(noSoftBreaks.slice(i + 1, i + 3))) {
+      if (noSoftBreaks[i] === '=' && /^[0-9A-Fa-f]{2}$/.test(noSoftBreaks.slice(i + 1, i + 3))) {
         bytes.push(parseInt(noSoftBreaks.slice(i + 1, i + 3), 16));
         i += 2;
       } else {
         for (const b of Buffer.from(noSoftBreaks[i], 'utf8')) bytes.push(b);
       }
     }
-    return Buffer.from(bytes).toString('utf8');
+    return Buffer.from(bytes);
   }
-  return content;
+  return Buffer.from(content, 'utf8');
 }
 
-function parseMimeEntity(headerText: string, bodyText: string): { text?: string; html?: string } {
-  const ctMatch = headerText.match(/Content-Type:\s*([^;\r\n]+)/i);
-  const contentType = (ctMatch ? ctMatch[1] : 'text/plain').trim().toLowerCase();
+/** Unfold and index an RFC 5322 header block (lower-case keys, first value wins). */
+function parseHeaderBlock(headerText: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const unfolded = headerText.replace(/\r?\n[ \t]+/g, ' ');
+  for (const line of unfolded.split(/\r?\n/)) {
+    const idx = line.indexOf(':');
+    if (idx <= 0) continue;
+    const key = line.slice(0, idx).trim().toLowerCase();
+    if (!key || Object.prototype.hasOwnProperty.call(headers, key)) continue;
+    headers[key] = line.slice(idx + 1).trim();
+  }
+  return headers;
+}
 
-  const cteMatch = headerText.match(/Content-Transfer-Encoding:\s*([^\s;\r\n]+)/i);
-  const encoding = (cteMatch ? cteMatch[1] : '').trim().toLowerCase();
+/** Split `type; key=value; key2="quoted"` into lower-case type and unquoted params. */
+function parseHeaderParams(value: string): { value: string; params: Record<string, string> } {
+  const [rawType, ...rawParams] = value.split(';');
+  const params: Record<string, string> = {};
+  for (const part of rawParams) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim().toLowerCase();
+    let val = part.slice(idx + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"')) {
+      val = val.slice(1, -1).replace(/\\(.)/g, '$1');
+    }
+    params[key] = val;
+  }
+  return { value: rawType.trim().toLowerCase(), params };
+}
+
+function parseAddressListHeader(value: string | undefined): string[] {
+  if (!value) return [];
+  const addresses: string[] = [];
+  for (const raw of value.split(',')) {
+    const part = raw.trim();
+    if (!part) continue;
+    const angle = part.match(/<([^<>]+)>/);
+    const candidate = angle
+      ? angle[1].trim()
+      : (part.match(/[^\s<>()]+@[^\s<>()]+/)?.[0] ?? part);
+    if (candidate) addresses.push(candidate);
+  }
+  return addresses;
+}
+
+function parseReferenceList(value: string | undefined): string[] {
+  if (!value) return [];
+  const tokens = value.match(/<[^<>]+>/g);
+  return tokens ? tokens.map((t) => t.trim()).filter(Boolean) : value.split(/\s+/).filter(Boolean);
+}
+
+function parseMessageHeaderMeta(headers: Record<string, string>): NonNullable<ExtractedMime['headers']> {
+  return {
+    to: parseAddressListHeader(headers['to']),
+    cc: parseAddressListHeader(headers['cc']),
+    inReplyTo: headers['in-reply-to']?.trim() || undefined,
+    references: parseReferenceList(headers['references']),
+    messageId: headers['message-id']?.trim() || undefined,
+  };
+}
+
+function guessedAttachmentName(contentType: string, index: number): string {
+  const subtype = contentType.includes('/') ? contentType.split('/')[1] : '';
+  const ext = subtype.replace(/[^a-z0-9.+-]/gi, '');
+  return `attachment-${index + 1}${ext ? `.${ext}` : ''}`;
+}
+
+function parseMimeEntity(headerText: string, bodyText: string, acc: MimeAccumulator, depth = 0): void {
+  if (depth > 10) return;
+  const headers = parseHeaderBlock(headerText);
+  const ct = parseHeaderParams(headers['content-type'] || 'text/plain');
+  const contentType = ct.value || 'text/plain';
+  const disp = parseHeaderParams(headers['content-disposition'] || '');
+  const disposition = disp.value;
+  const filename = disp.params['filename'] || ct.params['name'] || '';
+  const encoding = (headers['content-transfer-encoding'] || '').trim();
 
   if (contentType.startsWith('multipart/')) {
-    const boundaryMatch = headerText.match(/boundary=(?:"([^"]+)"|([^\s;]+))/i);
-    const boundary = boundaryMatch ? (boundaryMatch[1] || boundaryMatch[2]) : null;
-    if (boundary) {
-      const boundaryDelimiter = `--${boundary}`;
-      const rawParts = bodyText.split(boundaryDelimiter);
-      let foundText: string | undefined;
-      let foundHtml: string | undefined;
-
-      for (const rawPart of rawParts) {
-        const trimmed = rawPart.trim();
-        if (!trimmed || trimmed === '--') continue;
-        const partEnd = rawPart.search(/\r?\n\r?\n/);
-        if (partEnd === -1) continue;
-        const partHeaders = rawPart.slice(0, partEnd);
-        const partBody = rawPart.slice(partEnd).replace(/^\r?\n\r?\n/, '');
-        const res = parseMimeEntity(partHeaders, partBody);
-        if (res.text && !foundText) foundText = res.text;
-        if (res.html && !foundHtml) foundHtml = res.html;
-      }
-      return {
-        text: foundText ?? (foundHtml ? stripHtml(foundHtml) : undefined),
-        html: foundHtml,
-      };
+    const boundary = ct.params['boundary'];
+    if (!boundary) return;
+    const segments = bodyText.split(`--${boundary}`);
+    // Segment 0 is the preamble. A trailing segment beginning with `--` is the closing delimiter.
+    for (let i = 1; i < segments.length; i++) {
+      let part = segments[i];
+      if (part.startsWith('--')) break;
+      part = part.replace(/^\r?\n/, '');
+      const trimmedEnd = part.replace(/\r?\n$/, '');
+      const split = trimmedEnd.search(/\r?\n\r?\n/);
+      if (split === -1) continue;
+      const partHeaders = trimmedEnd.slice(0, split);
+      const partBody = trimmedEnd.slice(split).replace(/^\r?\n\r?\n/, '');
+      parseMimeEntity(partHeaders, partBody, acc, depth + 1);
     }
+    return;
   }
 
-  const decoded = decodeTransferEncoding(bodyText, encoding);
+  const bytes = decodeTransferBuffer(bodyText, encoding);
+  const isExplicitAttachment = disposition === 'attachment' || Boolean(filename);
+  if (isExplicitAttachment) {
+    acc.attachments.push({
+      filename: filename || guessedAttachmentName(contentType, acc.attachments.length),
+      contentType,
+      size: bytes.length,
+      contentBase64: bytes.toString('base64'),
+    });
+    return;
+  }
+
   if (contentType === 'text/html') {
-    return { html: decoded, text: stripHtml(decoded) };
+    if (acc.html === undefined) acc.html = bytes.toString('utf8');
+    return;
   }
   if (contentType === 'text/plain') {
-    return { text: decoded };
+    if (acc.text === undefined) acc.text = bytes.toString('utf8');
+    return;
   }
-  return { text: decoded };
+  // Non-text leaf (image, PDF, calendar part): keep it as an attachment rather than dropping it.
+  if (bytes.length > 0) {
+    acc.attachments.push({
+      filename: filename || guessedAttachmentName(contentType, acc.attachments.length),
+      contentType,
+      size: bytes.length,
+      contentBase64: bytes.toString('base64'),
+    });
+  }
 }
 
-export function extractMimeParts(raw: string): { text: string; html?: string } {
+export function extractMimeParts(raw: string): ExtractedMime {
   if (!raw || typeof raw !== 'string') {
     return { text: '' };
   }
@@ -867,11 +1035,41 @@ export function extractMimeParts(raw: string): { text: string; html?: string } {
     return { text: raw };
   }
 
-  const entity = parseMimeEntity(headerText, bodyText);
+  const acc: MimeAccumulator = { attachments: [] };
+  parseMimeEntity(headerText, bodyText, acc, 0);
+  const text = acc.text ?? (acc.html ? stripHtml(acc.html) : '');
   return {
-    text: entity.text ?? (entity.html ? stripHtml(entity.html) : raw),
-    html: entity.html,
+    text,
+    html: acc.html,
+    attachments: acc.attachments,
+    headers: parseMessageHeaderMeta(parseHeaderBlock(headerText)),
   };
+}
+
+/** Quote one IMAP argument (astring). Refuses CR/LF so a value cannot inject a command. */
+function imapQuote(value: string | undefined): string {
+  const text = value ?? '';
+  if (/[\r\n]/.test(text)) {
+    throw new Error('IMAP argument must not contain CR or LF');
+  }
+  return `"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function assertUid(uid: string): string {
+  const value = String(uid);
+  if (!/^\d+$/.test(value)) {
+    throw new Error(`Invalid IMAP UID: ${uid}`);
+  }
+  return value;
+}
+
+function requireFolderName(name: string): string {
+  if (typeof name !== 'string') throw new Error('Invalid folder name');
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 255 || /[\r\n\u0000]/.test(trimmed)) {
+    throw new Error('Invalid folder name');
+  }
+  return trimmed;
 }
 
 export class SimpleImapSession {
@@ -1012,22 +1210,29 @@ export class SimpleImapSession {
   }
 
   async status(folder: string, items = '(UNSEEN)', timeoutMs = 5000): Promise<string> {
-    return this.sendCommand(`STATUS "${folder}" ${items}`, timeoutMs);
+    return this.sendCommand(`STATUS ${imapQuote(folder)} ${items}`, timeoutMs);
   }
 
   async search(criteria: string, timeoutMs = 5000): Promise<string> {
+    if (/[\r\n]/.test(criteria)) {
+      throw new Error('IMAP SEARCH criteria must not contain CR or LF');
+    }
     return this.sendCommand(`UID SEARCH ${criteria}`, timeoutMs);
   }
 
   async store(uid: string, action: string, flags: string, timeoutMs = 5000): Promise<string> {
-    return this.sendCommand(`UID STORE ${uid} ${action} (${flags})`, timeoutMs);
+    const cleanUid = assertUid(uid);
+    if (!/^[+-]FLAGS(?:\.SILENT)?$/i.test(action)) {
+      throw new Error(`Invalid IMAP STORE action: ${action}`);
+    }
+    return this.sendCommand(`UID STORE ${cleanUid} ${action} (${flags})`, timeoutMs);
   }
 
   async append(folder: string, raw: string, flags?: string[], timeoutMs = 10000): Promise<string> {
     const tag = `A${String(this.tagCounter++).padStart(3, '0')}`;
     const flagsStr = flags && flags.length > 0 ? ` (${flags.join(' ')})` : '';
     const rawBuffer = Buffer.from(raw, 'utf8');
-    const header = `${tag} APPEND "${folder}"${flagsStr} {${rawBuffer.length}}\r\n`;
+    const header = `${tag} APPEND ${imapQuote(folder)}${flagsStr} {${rawBuffer.length}}\r\n`;
     if (!this.socket || this.socket.destroyed) {
       throw new Error('Socket is not connected');
     }
@@ -1101,6 +1306,29 @@ function parseSExp(str: string): SExpValue {
   return parseItem();
 }
 
+function parseEnvelopeAddressList(value: SExpValue | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (!Array.isArray(item)) continue;
+    const mailbox = typeof item[2] === 'string' ? item[2] : '';
+    const host = typeof item[3] === 'string' ? item[3] : '';
+    if (mailbox && host) out.push(`${mailbox}@${host}`);
+    else if (mailbox) out.push(mailbox);
+  }
+  return out;
+}
+
+function parseJsonStringArray(value: string | null | undefined): string[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function parseEnvelopeResponses(raw: string): EmailMessageSummary[] {
   const list: EmailMessageSummary[] = [];
   const lines = raw.split(/\r?\n/);
@@ -1114,6 +1342,9 @@ function parseEnvelopeResponses(raw: string): EmailMessageSummary[] {
     let from = 'unknown';
     let date = '';
     let messageId: string | undefined;
+    let inReplyTo: string | undefined;
+    let toAddresses: string[] = [];
+    let ccAddresses: string[] = [];
 
     const flagsMatch = line.match(/\bFLAGS\s+\(([^)]*)\)/i);
     const flagList = flagsMatch ? flagsMatch[1].split(/\s+/).filter(Boolean) : [];
@@ -1147,10 +1378,17 @@ function parseEnvelopeResponses(raw: string): EmailMessageSummary[] {
         if (typeof envSexp[9] === 'string' && envSexp[9]) {
           messageId = envSexp[9];
         }
+        // Slots 5/6 are To/Cc (address-list); slot 8 is In-Reply-To.
+        toAddresses = parseEnvelopeAddressList(envSexp[5]);
+        ccAddresses = parseEnvelopeAddressList(envSexp[6]);
+        if (typeof envSexp[8] === 'string' && envSexp[8]) inReplyTo = envSexp[8];
       }
     }
 
-    list.push({ uid, subject, from, date, flags: flagList, seen, flagged, answered, messageId });
+    list.push({
+      uid, subject, from, date, flags: flagList, seen, flagged, answered, messageId,
+      to: toAddresses, cc: ccAddresses, inReplyTo,
+    });
   }
   return list;
 }
@@ -1214,7 +1452,7 @@ export async function listFolders(
     await session.connect(String(account.host), Number(account.port) || 993, factory);
     await session.readBanner();
 
-    await session.sendCommand(`LOGIN "${account.username}" "${password}"`);
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
     const listRes = await session.list('""', '"*"');
 
     const folderMap = new Map<string, { name: string; unread: number; noselect: boolean }>();
@@ -1299,13 +1537,13 @@ export async function listMessages(
     await session.connect(String(account.host), Number(account.port) || 993, factory);
     await session.readBanner();
 
-    await session.sendCommand(`LOGIN "${account.username}" "${password}"`);
-    const selectRes = await session.sendCommand(`SELECT "${folder}"`);
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
+    const selectRes = await session.sendCommand(`SELECT ${imapQuote(folder)}`);
 
     let messages: EmailMessageSummary[] = [];
 
     if (query && query.trim()) {
-      const q = query.trim();
+      const q = query.trim().replace(/[\r\n]+/g, ' ');
       const standardKeywords = /^(ALL|UNSEEN|SEEN|FLAGGED|UNFLAGGED|ANSWERED|UNANSWERED|DELETED|NEW|OLD|RECENT|FROM|TO|SUBJECT|BODY|TEXT)\b/i;
       const searchCriteria = standardKeywords.test(q) ? q : `TEXT "${q.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
       const searchRes = await session.search(searchCriteria);
@@ -1332,16 +1570,23 @@ export async function listMessages(
 
     for (const msg of messages) {
       db.prepare(`
-        INSERT INTO email_messages_cache (id, account_id, uid, subject, from_addr, date, created_at, folder, flags, message_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO email_messages_cache (id, account_id, uid, subject, from_addr, date, created_at, folder, flags, message_id, to_addrs, cc_addrs, in_reply_to)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(account_id, folder, uid) DO UPDATE SET
           subject = excluded.subject,
           from_addr = excluded.from_addr,
           date = excluded.date,
           folder = excluded.folder,
           flags = excluded.flags,
-          message_id = excluded.message_id
-      `).run(randomUUID(), accountId, msg.uid, msg.subject, msg.from, msg.date, Date.now(), folder, JSON.stringify(msg.flags ?? []), msg.messageId ?? null);
+          message_id = excluded.message_id,
+          to_addrs = excluded.to_addrs,
+          cc_addrs = excluded.cc_addrs,
+          in_reply_to = excluded.in_reply_to
+      `).run(
+        randomUUID(), accountId, msg.uid, msg.subject, msg.from, msg.date, Date.now(), folder,
+        JSON.stringify(msg.flags ?? []), msg.messageId ?? null,
+        JSON.stringify(msg.to ?? []), JSON.stringify(msg.cc ?? []), msg.inReplyTo ?? null
+      );
     }
 
     session.close();
@@ -1350,19 +1595,16 @@ export async function listMessages(
     session.close();
     const reason = err instanceof Error ? err.message : String(err);
     const cachedRows = db.prepare(`
-      SELECT uid, subject, from_addr as "from", date, flags, message_id
+      SELECT uid, subject, from_addr as "from", date, flags, message_id, to_addrs, cc_addrs, in_reply_to
       FROM email_messages_cache
       WHERE account_id = ? AND (folder = ? OR folder IS NULL)
       ORDER BY created_at DESC
-    `).all(accountId, folder) as Array<{ uid: string; subject: string; from: string; date: string; flags?: string | null; message_id?: string | null }>;
+    `).all(accountId, folder) as Array<{ uid: string; subject: string; from: string; date: string; flags?: string | null; message_id?: string | null; to_addrs?: string | null; cc_addrs?: string | null; in_reply_to?: string | null }>;
 
     const messages: EmailMessageSummary[] = cachedRows.map((r) => {
-      let flagList: string[] = [];
-      try {
-        flagList = r.flags ? JSON.parse(r.flags) : [];
-      } catch {
-        // ignore
-      }
+      const flagList = parseJsonStringArray(r.flags);
+      const to = parseJsonStringArray(r.to_addrs);
+      const cc = parseJsonStringArray(r.cc_addrs);
       return {
         uid: r.uid,
         subject: r.subject,
@@ -1373,6 +1615,9 @@ export async function listMessages(
         flagged: flagList.some((f) => /\\flagged/i.test(f)),
         answered: flagList.some((f) => /\\answered/i.test(f)),
         messageId: r.message_id ?? undefined,
+        to,
+        cc,
+        inReplyTo: r.in_reply_to ?? undefined,
       };
     });
 
@@ -1416,8 +1661,8 @@ export async function setMessageFlags(
     await session.connect(String(account.host), Number(account.port) || 993, factory);
     await session.readBanner();
 
-    await session.sendCommand(`LOGIN "${account.username}" "${password}"`);
-    await session.sendCommand(`SELECT "${folder}"`);
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
+    await session.sendCommand(`SELECT ${imapQuote(folder)}`);
 
     const addFlags: string[] = [];
     const remFlags: string[] = [];
@@ -1492,7 +1737,7 @@ export async function appendMessage(
     await session.connect(String(account.host), Number(account.port) || 993, factory);
     await session.readBanner();
 
-    await session.sendCommand(`LOGIN "${account.username}" "${password}"`);
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
     await session.append(folder, raw, ['\\Seen']);
     session.close();
   } catch (err) {
@@ -1523,6 +1768,7 @@ export async function readMessage(
       ? folderOrFactory
       : (typeof uidOrFolderOrFactory === 'function' ? uidOrFolderOrFactory : maybeSocketFactory));
   ensureEmailTables(db);
+  const cleanUid = assertUid(uid);
 
   const account = db.prepare('SELECT * FROM email_accounts WHERE id = ?').get(accountId) as Record<string, unknown> | undefined;
   if (!account) {
@@ -1531,7 +1777,26 @@ export async function readMessage(
 
   const cachedRow = db.prepare(`
     SELECT * FROM email_messages_cache WHERE account_id = ? AND folder = ? AND uid = ?
-  `).get(accountId, folder, uid) as { id: string; subject: string; from_addr: string; date: string; body?: string | null; flags?: string | null } | undefined;
+  `).get(accountId, folder, uid) as {
+    id: string;
+    subject: string;
+    from_addr: string;
+    date: string;
+    body?: string | null;
+    flags?: string | null;
+    message_id?: string | null;
+    to_addrs?: string | null;
+    cc_addrs?: string | null;
+    in_reply_to?: string | null;
+  } | undefined;
+
+  const cachedFlags = parseJsonStringArray(cachedRow?.flags);
+  const cachedFlagsSummary = {
+    flags: cachedFlags,
+    seen: cachedFlags.some((f) => /\\seen/i.test(f)),
+    flagged: cachedFlags.some((f) => /\\flagged/i.test(f)),
+    answered: cachedFlags.some((f) => /\\answered/i.test(f)),
+  };
 
   const password = account.password_enc ? revealSecret(String(account.password_enc)) : '';
   const factory = socketFactory ?? customSocketFactory;
@@ -1541,59 +1806,266 @@ export async function readMessage(
     await session.connect(String(account.host), Number(account.port) || 993, factory);
     await session.readBanner();
 
-    await session.sendCommand(`LOGIN "${account.username}" "${password}"`);
-    await session.sendCommand(`SELECT "${folder}"`);
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
+    await session.sendCommand(`SELECT ${imapQuote(folder)}`);
 
-    const fetchRes = await session.sendCommand(`UID FETCH ${uid} (UID BODY[])`);
+    // PEEK: reading must not silently mark the message \Seen; the UI/flag path owns that.
+    const fetchRes = await session.sendCommand(`UID FETCH ${cleanUid} (UID BODY.PEEK[])`);
     const rawBody = parseBodyResponse(fetchRes);
     const mime = extractMimeParts(rawBody);
+    const headers = mime.headers;
+    const to = headers?.to?.length ? headers.to : parseJsonStringArray(cachedRow?.to_addrs);
+    const cc = headers?.cc?.length ? headers.cc : parseJsonStringArray(cachedRow?.cc_addrs);
+    const inReplyTo = headers?.inReplyTo ?? cachedRow?.in_reply_to ?? undefined;
+    const messageId = cachedRow?.message_id ?? headers?.messageId ?? undefined;
+    const references = headers?.references ?? [];
+    const toJson = to.length > 0 ? JSON.stringify(to) : null;
+    const ccJson = cc.length > 0 ? JSON.stringify(cc) : null;
 
     const now = Date.now();
     const id = cachedRow?.id ?? randomUUID();
     const subject = cachedRow?.subject ?? '(No Subject)';
     const from = cachedRow?.from_addr ?? 'unknown';
     const date = cachedRow?.date ?? '';
+    const bodyText = mime.text || rawBody;
 
     db.prepare(`
-      INSERT INTO email_messages_cache (id, account_id, uid, subject, from_addr, date, body, created_at, folder)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO email_messages_cache (id, account_id, uid, subject, from_addr, date, body, created_at, folder, to_addrs, cc_addrs, in_reply_to, message_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(account_id, folder, uid) DO UPDATE SET
         body = excluded.body,
-        created_at = excluded.created_at
-    `).run(id, accountId, uid, subject, from, date, rawBody, now, folder);
+        created_at = excluded.created_at,
+        to_addrs = COALESCE(excluded.to_addrs, email_messages_cache.to_addrs),
+        cc_addrs = COALESCE(excluded.cc_addrs, email_messages_cache.cc_addrs),
+        in_reply_to = COALESCE(excluded.in_reply_to, email_messages_cache.in_reply_to),
+        message_id = COALESCE(excluded.message_id, email_messages_cache.message_id)
+    `).run(id, accountId, cleanUid, subject, from, date, rawBody, now, folder, toJson, ccJson, inReplyTo ?? null, messageId ?? null);
 
     session.close();
     return {
       id,
       accountId,
-      uid,
+      uid: cleanUid,
       subject,
       from,
       date,
-      body: mime.text || rawBody,
-      text: mime.text || rawBody,
+      body: bodyText,
+      text: bodyText,
       html: mime.html,
+      attachments: mime.attachments ?? [],
+      to,
+      cc,
+      inReplyTo,
+      references,
+      messageId,
+      folder,
+      ...cachedFlagsSummary,
       cached: false,
     };
   } catch (err) {
     session.close();
     if (cachedRow && cachedRow.body !== null && cachedRow.body !== undefined) {
       const mime = extractMimeParts(cachedRow.body);
+      const headers = mime.headers;
+      const to = headers?.to?.length ? headers.to : parseJsonStringArray(cachedRow.to_addrs);
+      const cc = headers?.cc?.length ? headers.cc : parseJsonStringArray(cachedRow.cc_addrs);
+      const bodyText = mime.text || cachedRow.body;
       return {
         id: cachedRow.id,
         accountId,
-        uid,
+        uid: cleanUid,
         subject: cachedRow.subject ?? '(No Subject)',
         from: cachedRow.from_addr ?? 'unknown',
         date: cachedRow.date ?? '',
-        body: mime.text || cachedRow.body,
-        text: mime.text || cachedRow.body,
+        body: bodyText,
+        text: bodyText,
         html: mime.html,
+        attachments: mime.attachments ?? [],
+        to,
+        cc,
+        inReplyTo: headers?.inReplyTo ?? cachedRow.in_reply_to ?? undefined,
+        references: headers?.references ?? [],
+        messageId: cachedRow.message_id ?? headers?.messageId ?? undefined,
+        folder,
+        ...cachedFlagsSummary,
         cached: true,
         error: err instanceof Error ? err.message : String(err),
       };
     }
     throw err;
+  }
+}
+
+async function accountImapSession<T>(
+  db: Database,
+  accountId: string,
+  socketFactory: SocketFactory | undefined,
+  run: (session: SimpleImapSession, account: Record<string, unknown>) => Promise<T>
+): Promise<T> {
+  const account = db.prepare('SELECT * FROM email_accounts WHERE id = ?').get(accountId) as Record<string, unknown> | undefined;
+  if (!account) {
+    throw new Error(`Email account not found: ${accountId}`);
+  }
+  const password = account.password_enc ? revealSecret(String(account.password_enc)) : '';
+  const session = new SimpleImapSession();
+  try {
+    await session.connect(String(account.host), Number(account.port) || 993, socketFactory ?? customSocketFactory);
+    await session.readBanner();
+    await session.sendCommand(`LOGIN ${imapQuote(String(account.username))} ${imapQuote(password)}`);
+    return await run(session, account);
+  } finally {
+    session.close();
+  }
+}
+
+async function findTrashFolder(session: SimpleImapSession): Promise<string | null> {
+  const listRes = await session.sendCommand('LIST "" "*"');
+  const lineRegex = /^\*\s+LIST\s+\((.*?)\)\s+(?:"([^"]*)"|NIL)\s+(?:"([^"]*)"|(\S+))/i;
+  const folders: Array<{ name: string; flags: string }> = [];
+  for (const line of listRes.split(/\r?\n/)) {
+    const m = line.match(lineRegex);
+    if (!m) continue;
+    const name = (m[3] !== undefined ? m[3] : m[4]) || '';
+    if (name) folders.push({ name, flags: m[1] || '' });
+  }
+  const special = folders.find((f) => /\\Trash\b/i.test(f.flags));
+  if (special) return special.name;
+  const names = new Set(['trash', 'deleted', 'deleted messages', 'удалённые', 'удаленные']);
+  return folders.find((f) => names.has(f.name.toLowerCase()))?.name ?? null;
+}
+
+async function moveSelectedMessage(session: SimpleImapSession, uid: string, toFolder: string): Promise<void> {
+  const cleanUid = assertUid(uid);
+  const target = requireFolderName(toFolder);
+  try {
+    await session.sendCommand(`UID MOVE ${cleanUid} ${imapQuote(target)}`);
+    return;
+  } catch {
+    // RFC 6851 UID MOVE is optional: COPY + mark deleted + EXPUNGE on refusal.
+  }
+  await session.sendCommand(`UID COPY ${cleanUid} ${imapQuote(target)}`);
+  await session.sendCommand(`UID STORE ${cleanUid} +FLAGS (\\Deleted)`);
+  await session.sendCommand('EXPUNGE');
+}
+
+export async function createFolder(
+  dbOrAccountId: Database | string,
+  accountIdOrName: string,
+  nameOrFactory?: string | SocketFactory,
+  maybeFactory?: SocketFactory
+): Promise<void> {
+  const isDbFirst = typeof dbOrAccountId !== 'string';
+  const db = isDbFirst ? (dbOrAccountId as Database) : getDb();
+  const accountId = isDbFirst ? accountIdOrName : (dbOrAccountId as string);
+  const name = isDbFirst ? (nameOrFactory as string) : accountIdOrName;
+  const socketFactory = typeof nameOrFactory === 'function' ? nameOrFactory : maybeFactory;
+  ensureEmailTables(db);
+  const folder = requireFolderName(name);
+  await accountImapSession(db, accountId, socketFactory, async (session) => {
+    await session.sendCommand(`CREATE ${imapQuote(folder)}`);
+  });
+}
+
+export async function deleteFolder(
+  dbOrAccountId: Database | string,
+  accountIdOrName: string,
+  nameOrFactory?: string | SocketFactory,
+  maybeFactory?: SocketFactory
+): Promise<void> {
+  const isDbFirst = typeof dbOrAccountId !== 'string';
+  const db = isDbFirst ? (dbOrAccountId as Database) : getDb();
+  const accountId = isDbFirst ? accountIdOrName : (dbOrAccountId as string);
+  const name = isDbFirst ? (nameOrFactory as string) : accountIdOrName;
+  const socketFactory = typeof nameOrFactory === 'function' ? nameOrFactory : maybeFactory;
+  ensureEmailTables(db);
+  const folder = requireFolderName(name);
+  if (folder.toUpperCase() === 'INBOX') {
+    throw new Error('Cannot delete INBOX folder');
+  }
+  await accountImapSession(db, accountId, socketFactory, async (session) => {
+    await session.sendCommand(`DELETE ${imapQuote(folder)}`);
+  });
+  db.prepare('DELETE FROM email_messages_cache WHERE account_id = ? AND folder = ?').run(accountId, folder);
+}
+
+export async function moveMessage(
+  dbOrAccountId: Database | string,
+  accountIdOrFolder: string,
+  folderOrUid: string,
+  uidOrTo: string,
+  toOrFactory?: string | SocketFactory,
+  maybeFactory?: SocketFactory
+): Promise<void> {
+  const isDbFirst = typeof dbOrAccountId !== 'string';
+  const db = isDbFirst ? (dbOrAccountId as Database) : getDb();
+  const accountId = isDbFirst ? accountIdOrFolder : (dbOrAccountId as string);
+  const folder = requireFolderName(isDbFirst ? folderOrUid : accountIdOrFolder);
+  const uid = assertUid(isDbFirst ? uidOrTo : folderOrUid);
+  const toFolder = requireFolderName(isDbFirst ? (toOrFactory as string) : uidOrTo);
+  const socketFactory = typeof toOrFactory === 'function' ? toOrFactory : maybeFactory;
+  ensureEmailTables(db);
+  if (folder === toFolder) return;
+  await accountImapSession(db, accountId, socketFactory, async (session) => {
+    await session.sendCommand(`SELECT ${imapQuote(folder)}`);
+    await moveSelectedMessage(session, uid, toFolder);
+  });
+  db.prepare('DELETE FROM email_messages_cache WHERE account_id = ? AND folder = ? AND uid = ?').run(accountId, folder, uid);
+}
+
+export async function deleteMessage(
+  dbOrAccountId: Database | string,
+  accountIdOrFolder: string,
+  folderOrUid: string,
+  uidOrFactory?: string | SocketFactory,
+  maybeFactory?: SocketFactory
+): Promise<void> {
+  const isDbFirst = typeof dbOrAccountId !== 'string';
+  const db = isDbFirst ? (dbOrAccountId as Database) : getDb();
+  const accountId = isDbFirst ? accountIdOrFolder : (dbOrAccountId as string);
+  const folder = requireFolderName(isDbFirst ? folderOrUid : accountIdOrFolder);
+  const uid = assertUid(isDbFirst ? (uidOrFactory as string) : folderOrUid);
+  const socketFactory = typeof uidOrFactory === 'function' ? uidOrFactory : maybeFactory;
+  ensureEmailTables(db);
+  await accountImapSession(db, accountId, socketFactory, async (session) => {
+    await session.sendCommand(`SELECT ${imapQuote(folder)}`);
+    if (folder.toLowerCase() !== 'trash') {
+      const trashFolder = await findTrashFolder(session);
+      if (trashFolder && trashFolder.toLowerCase() !== folder.toLowerCase()) {
+        // Only move when Trash actually exists. A transient MOVE/COPY failure propagates
+        // instead of falling through to an irreversible EXPUNGE of the original folder.
+        await moveSelectedMessage(session, uid, trashFolder);
+        return;
+      }
+    }
+    await session.sendCommand(`UID STORE ${uid} +FLAGS (\\Deleted)`);
+    await session.sendCommand('EXPUNGE');
+  });
+  db.prepare('DELETE FROM email_messages_cache WHERE account_id = ? AND folder = ? AND uid = ?').run(accountId, folder, uid);
+}
+
+export async function markAllRead(
+  dbOrAccountId: Database | string,
+  accountIdOrFolder: string,
+  folderOrFactory?: string | SocketFactory,
+  maybeFactory?: SocketFactory
+): Promise<void> {
+  const isDbFirst = typeof dbOrAccountId !== 'string';
+  const db = isDbFirst ? (dbOrAccountId as Database) : getDb();
+  const accountId = isDbFirst ? accountIdOrFolder : (dbOrAccountId as string);
+  const folder = requireFolderName(isDbFirst ? (folderOrFactory as string) : accountIdOrFolder);
+  const socketFactory = typeof folderOrFactory === 'function' ? folderOrFactory : maybeFactory;
+  ensureEmailTables(db);
+  await accountImapSession(db, accountId, socketFactory, async (session) => {
+    const selectRes = await session.sendCommand(`SELECT ${imapQuote(folder)}`);
+    const existsMatch = selectRes.match(/^\*\s+(\d+)\s+EXISTS/im);
+    if (existsMatch && Number(existsMatch[1]) === 0) return;
+    await session.sendCommand('UID STORE 1:* +FLAGS (\\Seen)');
+  });
+  const rows = db.prepare('SELECT uid, flags FROM email_messages_cache WHERE account_id = ? AND folder = ?').all(accountId, folder) as Array<{ uid: string; flags?: string | null }>;
+  for (const row of rows) {
+    const flags = parseJsonStringArray(row.flags);
+    if (!flags.some((f) => /\\seen/i.test(f))) flags.push('\\Seen');
+    db.prepare('UPDATE email_messages_cache SET flags = ? WHERE account_id = ? AND folder = ? AND uid = ?').run(JSON.stringify(flags), accountId, folder, row.uid);
   }
 }
 
@@ -1606,7 +2078,7 @@ export function createImapClient(
       const session = new SimpleImapSession();
       await session.connect(config.host, config.port ?? 993, socketFactory ?? customSocketFactory);
       await session.readBanner();
-      await session.sendCommand(`LOGIN "${config.username}" "${config.password ?? ''}"`);
+      await session.sendCommand(`LOGIN ${imapQuote(config.username)} ${imapQuote(config.password ?? '')}`);
       await session.sendCommand('SELECT INBOX');
       const fetchRes = await session.sendCommand('UID FETCH 1:* (UID ENVELOPE)');
       const messages = parseEnvelopeResponses(fetchRes);
@@ -1617,9 +2089,9 @@ export function createImapClient(
       const session = new SimpleImapSession();
       await session.connect(config.host, config.port ?? 993, socketFactory ?? customSocketFactory);
       await session.readBanner();
-      await session.sendCommand(`LOGIN "${config.username}" "${config.password ?? ''}"`);
+      await session.sendCommand(`LOGIN ${imapQuote(config.username)} ${imapQuote(config.password ?? '')}`);
       await session.sendCommand('SELECT INBOX');
-      const fetchRes = await session.sendCommand(`UID FETCH ${uid} (UID BODY[])`);
+      const fetchRes = await session.sendCommand(`UID FETCH ${assertUid(uid)} (UID BODY.PEEK[])`);
       const body = parseBodyResponse(fetchRes);
       session.close();
       return body;

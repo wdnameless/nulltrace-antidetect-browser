@@ -1,18 +1,36 @@
 // Ensures the fingerprint-chromium kernel exists on disk before packaging or dev run.
 // Aligned with src/main/util/kernelAcquire.ts — verifies SHA256 digest before extraction.
 // Usage: node scripts/ensure-kernel.mjs (also runs automatically via `predist` / dev)
-import { existsSync, mkdirSync, createWriteStream, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, createWriteStream, unlinkSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
 import AdmZip from 'adm-zip';
-import { createRequire } from 'node:module';
-
-// The compiled locator, so this script and the app cannot disagree about where a kernel lives.
-const require = createRequire(import.meta.url);
-const { findKernelExecutable } = require('../dist/src/main/util/kernelLayout.js');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Standalone locator: the app's kernelLayout helper was deleted with the legacy UI/routes.
+// This dev-only script stays self-contained for the stealth-parity CI probe.
+function findKernelExecutable(rootDir) {
+  if (!existsSync(rootDir)) return null;
+  const wanted = process.platform === 'win32'
+    ? /^(chrome\.exe)$/i
+    : process.platform === 'darwin'
+      ? /^(Chromium|Chrome)$/
+      : /^(chromium|google-chrome|.*\.AppImage)$/i;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(full);
+      else if (entry.isFile() && wanted.test(entry.name)) return full;
+    }
+  }
+  return null;
+}
 
 // The pinned kernel, per platform — mirroring `src/main/util/kernelAcquire.ts`. Windows was the only
 // platform this script served; it named the Windows ZIP, extracted into a Windows-shaped directory

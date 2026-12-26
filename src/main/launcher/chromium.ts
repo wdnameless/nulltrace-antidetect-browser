@@ -249,7 +249,8 @@ function cleanup(rec: RunningProfile): void {
 export async function buildChromiumArgs(
   cfg: LaunchConfig,
   proxyServer?: string,
-  transportFlags: string[] = []
+  transportFlags: string[] = [],
+  opts: { nativeEngine?: boolean } = {}
 ): Promise<string[]> {
   // Tell the JavaScript stealth layer which surfaces the KERNEL is already spoofing, so it stands
   // down on those rather than overwriting them on the main thread only.
@@ -267,10 +268,17 @@ export async function buildChromiumArgs(
   //
   // A local rather than reassigning the `cfg` parameter: shadowing an argument makes every later
   // read of `cfg` in this long function ambiguous about which shape it sees.
+  // Fury's native persona already covers every surface this extension would
+  // touch (navigator/client hints/screen/canvas/WebGL/WebGPU/audio/voices/fonts/
+  // media devices/timezone/permissions/battery/automation traces). Loading the
+  // JS layer on top only re-introduces detectable JS patches and page-vs-worker
+  // divergence, so a native-engine launch loads no stealth extension at all.
   const stealthCfg =
-    cfg.stealth && cfg.fingerprint && cfg.fingerprint.seed > 0
+    cfg.stealth && cfg.fingerprint && cfg.fingerprint.seed > 0 && !opts.nativeEngine
       ? { ...cfg.stealth, engineCovers: { canvas: true, deviceMemory: true, clientHints: true, webgl: true, rects: true, audio: true } }
-      : cfg.stealth;
+      : opts.nativeEngine
+        ? undefined
+        : cfg.stealth;
   const args: string[] = [
     `--user-data-dir=${cfg.userDataDir}`,
     '--remote-debugging-port=0',
@@ -578,7 +586,7 @@ export async function startProfile(cfg: LaunchConfig): Promise<StartResult> {
     // ignore
   }
   // Task 2.2: fail closed before launching if stealth extension artifact is tampered or unsigned
-  if (cfg.stealth) {
+  if (cfg.stealth && !isFuryExecutable(executable)) {
     const stealthExtDir = path.join(cfg.userDataDir, 'stealth-ext');
     if (fs.existsSync(stealthExtDir)) {
       try {
@@ -728,7 +736,9 @@ export async function startProfile(cfg: LaunchConfig): Promise<StartResult> {
   } else {
     registerUdpRelayState(cfg.profileId, 'unavailable');
   }
-  const args = await buildChromiumArgs(cfg, proxyServer, transportFlags);
+  const args = await buildChromiumArgs(cfg, proxyServer, transportFlags, {
+    nativeEngine: isFuryExecutable(executable),
+  });
 
   /**
    * Which title mechanism this launch uses. Computed once here, before the spawn, so the
@@ -759,7 +769,7 @@ export async function startProfile(cfg: LaunchConfig): Promise<StartResult> {
       if (proxyRelayCleanup) proxyRelayCleanup();
       if (tunnel) void tunnel.close();
       throw new Error(
-        `Browser binary not found at "${executable}". Install the browser kernel in Settings, or set CHROMIUM_PATH.`
+        `Browser binary not found at "${executable}". Install Fury in Settings → Browser Engines, or set CHROMIUM_PATH.`
       );
     }
     if (isFuryExecutable(executable)) {

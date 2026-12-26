@@ -27,8 +27,16 @@ const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nt-context-probe-'));
 // cannot throw on our own static import.meta.url.
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { buildStealthScript } = require(path.join(ROOT, 'dist/src/main/proxy/stealthInjection.js'));
-const { getPlatformAsset } = require(path.join(ROOT, 'dist/src/main/util/kernelAcquire.js'));
 const { resolveGpuFlags } = require(path.join(ROOT, 'dist/src/main/util/gpuBackend.js'));
+
+// Pinned legacy-kernel asset paths for the CI probe. Inlined instead of importing the
+// deleted kernelAcquire helper: the probe still measures stealth JS against the pinned
+// 148 build, but the product no longer ships or downloads it.
+const KERNEL_EXE_SUBPATHS = {
+  win32: path.join('ungoogled-chromium_148.0.7778.215-1.1_windows_x64', 'chrome.exe'),
+  linux: 'ungoogled-chromium-148.0.7778.215-1-x86_64.AppImage',
+  darwin: path.join('Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+};
 
 // Kernel path comes from the same place `npm run ensure-kernel` writes it: `<repo>/data/chromium`,
 // NOT `getKernelDirectory()` from the product's config.
@@ -45,8 +53,9 @@ const EXE = process.env.NT_KERNEL_EXE
   ? path.resolve(process.env.NT_KERNEL_EXE)
   : (() => {
       const kernelDir = path.join(ROOT, 'data', 'chromium', 'fingerprint-chromium');
-      const asset = getPlatformAsset(process.platform);
-      return path.join(kernelDir, asset.executableSubpath);
+      const subpath = KERNEL_EXE_SUBPATHS[process.platform];
+      if (!subpath) throw new Error(`Unsupported probe platform: ${process.platform}`);
+      return path.join(kernelDir, subpath);
     })();
 if (!fs.existsSync(EXE)) {
   console.error(`[probe] kernel binary not found at ${EXE}\n` +

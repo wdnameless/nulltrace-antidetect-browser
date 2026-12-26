@@ -573,27 +573,32 @@ export function buildStealthScript(opts: StealthOptions): string {
       enumerable: false,
     });
   } catch (e) {}
+  const patchedRealms = new WeakSet();
+  function formatToString(thisArg, args) {
+    if (thisArg === customToString) {
+      return 'function toString() { [native code] }';
+    }
+    if (typeof thisArg !== 'function') {
+      let directProto = null;
+      try {
+        directProto = thisArg !== null && thisArg !== undefined ? Object.getPrototypeOf(thisArg) : null;
+      } catch (e) {}
+      if (directProto && nativeFunctions.has(directProto)) {
+        return functionToStringThrower.toString();
+      }
+      return origToString.apply(thisArg, args);
+    }
+    if (nativeFunctions.has(thisArg)) {
+      const name = customNames.get(thisArg) || thisArg.name || '';
+      return 'function ' + name + '() { [native code] }';
+    }
+    return origToString.apply(thisArg, args);
+  }
+
   let customToString;
   customToString = new Proxy(toStringTarget, {
     apply: function toString(_target, thisArg, args) {
-      if (thisArg === customToString) {
-        return 'function toString() { [native code] }';
-      }
-      if (typeof thisArg !== 'function') {
-        let directProto = null;
-        try {
-          directProto = thisArg !== null && thisArg !== undefined ? Object.getPrototypeOf(thisArg) : null;
-        } catch (e) {}
-        if (directProto && nativeFunctions.has(directProto)) {
-          return functionToStringThrower.toString();
-        }
-        return origToString.apply(thisArg, args);
-      }
-      if (nativeFunctions.has(thisArg)) {
-        const name = customNames.get(thisArg) || thisArg.name || '';
-        return 'function ' + name + '() { [native code] }';
-      }
-      return origToString.apply(thisArg, args);
+      return formatToString(thisArg, args);
     },
     setPrototypeOf(_target, proto) {
       let current = proto;
@@ -607,6 +612,85 @@ export function buildStealthScript(opts: StealthOptions): string {
   nativeFunctions.add(customToString);
   customNames.set(customToString, 'toString');
 
+  // A page can pull an unmodified Function.prototype.toString out of a fresh
+  // same-origin iframe and call it on our wrapped functions. V8's native
+  // toString renders any callable Proxy as anonymous ("function () { [native
+  // code] }"), while real native methods are named, so that realm must get the
+  // same named-toString treatment before the page can look through it.
+  function patchRealm(win) {
+    try {
+      if (!win || win === window || patchedRealms.has(win)) return;
+      const theirFunction = win.Function;
+      if (!theirFunction || !theirFunction.prototype) return;
+      const theirNativeToString = theirFunction.prototype.toString;
+      if (typeof theirNativeToString !== 'function') return;
+      const TheirProxy = win.Proxy || Proxy;
+      const realmToString = new TheirProxy(theirNativeToString, {
+        apply: function toString(_target, thisArg, args) {
+          return formatToString(thisArg, args);
+        },
+      });
+      nativeFunctions.add(realmToString);
+      customNames.set(realmToString, 'toString');
+      win.Object.defineProperty(theirFunction.prototype, 'toString', {
+        value: realmToString,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      patchedRealms.add(win);
+    } catch (e) {}
+  }
+
+  function hookFrameWindowAccessor(proto, prop) {
+    try {
+      if (!proto) return;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || typeof desc.get !== 'function') return;
+      const origGet = desc.get;
+      const wrappedGet = new Proxy(origGet, {
+        apply: function (_target, thisArg, args) {
+          const win = origGet.apply(thisArg, args);
+          if (win) patchRealm(win);
+          return win;
+        },
+      });
+      nativeFunctions.add(wrappedGet);
+      customNames.set(wrappedGet, 'get ' + prop);
+      Object.defineProperty(proto, prop, {
+        get: wrappedGet,
+        configurable: desc.configurable,
+        enumerable: desc.enumerable,
+      });
+    } catch (e) {}
+  }
+
+  function hookFrameDocumentAccessor(proto, prop) {
+    try {
+      if (!proto) return;
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || typeof desc.get !== 'function') return;
+      const origGet = desc.get;
+      const wrappedGet = new Proxy(origGet, {
+        apply: function (_target, thisArg, args) {
+          const doc = origGet.apply(thisArg, args);
+          try {
+            const win = doc && doc.defaultView;
+            if (win) patchRealm(win);
+          } catch (e) {}
+          return doc;
+        },
+      });
+      nativeFunctions.add(wrappedGet);
+      customNames.set(wrappedGet, 'get ' + prop);
+      Object.defineProperty(proto, prop, {
+        get: wrappedGet,
+        configurable: desc.configurable,
+        enumerable: desc.enumerable,
+      });
+    } catch (e) {}
+  }
+
   try {
     Object.defineProperty(Function.prototype, 'toString', {
       value: customToString,
@@ -615,6 +699,124 @@ export function buildStealthScript(opts: StealthOptions): string {
       configurable: true,
     });
   } catch (e) {}
+  if (typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype) {
+    hookFrameWindowAccessor(HTMLIFrameElement.prototype, 'contentWindow');
+    hookFrameDocumentAccessor(HTMLIFrameElement.prototype, 'contentDocument');
+  }
+  if (typeof Document !== 'undefined' && Document.prototype) {
+    hookFrameWindowAccessor(Document.prototype, 'defaultView');
+  }
+
+  function collectIframes(node, out) {
+    try {
+      if (!node) return;
+      if (typeof node.tagName === 'string' && node.tagName.toUpperCase() === 'IFRAME') {
+        out.push(node);
+        return;
+      }
+      if (node.childElementCount && node.querySelectorAll) {
+        const frames = node.querySelectorAll('iframe');
+        for (let i = 0; i < frames.length; i++) out.push(frames[i]);
+      }
+    } catch (e) {}
+  }
+
+  function patchIframeList(candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        const frameWin = candidates[i].contentWindow;
+        if (frameWin) patchRealm(frameWin);
+      } catch (e) {}
+    }
+  }
+
+  function hookIframeInsert(proto, method, index) {
+    try {
+      if (!proto) return;
+      const desc = Object.getOwnPropertyDescriptor(proto, method);
+      if (!desc || typeof desc.value !== 'function') return;
+      const orig = desc.value;
+      const wrapped = new Proxy(orig, {
+        apply: function (_target, thisArg, args) {
+          const candidates = [];
+          if (index === -1) {
+            for (let i = 0; i < args.length; i++) collectIframes(args[i], candidates);
+          } else {
+            collectIframes(args[index], candidates);
+          }
+          const result = orig.apply(thisArg, args);
+          patchIframeList(candidates);
+          return result;
+        },
+      });
+      nativeFunctions.add(wrapped);
+      customNames.set(wrapped, method);
+      Object.defineProperty(proto, method, {
+        value: wrapped,
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+    } catch (e) {}
+  }
+
+  function hookInnerHtmlIframePatch(proto) {
+    try {
+      if (!proto) return;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'innerHTML');
+      if (!desc || typeof desc.set !== 'function') return;
+      const origSet = desc.set;
+      const wrappedSet = new Proxy(origSet, {
+        apply: function (_target, thisArg, args) {
+          const result = origSet.apply(thisArg, args);
+          const html = args[0];
+          if (typeof html === 'string' && html.toLowerCase().indexOf('iframe') !== -1) {
+            const candidates = [];
+            try {
+              const frames = thisArg.querySelectorAll ? thisArg.querySelectorAll('iframe') : [];
+              for (let i = 0; i < frames.length; i++) candidates.push(frames[i]);
+            } catch (e) {}
+            patchIframeList(candidates);
+          }
+          return result;
+        },
+      });
+      nativeFunctions.add(wrappedSet);
+      customNames.set(wrappedSet, 'set innerHTML');
+      Object.defineProperty(proto, 'innerHTML', {
+        get: desc.get,
+        set: wrappedSet,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+    } catch (e) {}
+  }
+
+  if (typeof Node !== 'undefined' && Node.prototype) {
+    hookIframeInsert(Node.prototype, 'appendChild', 0);
+    hookIframeInsert(Node.prototype, 'insertBefore', 0);
+    hookIframeInsert(Node.prototype, 'replaceChild', 0);
+  }
+  if (typeof Element !== 'undefined' && Element.prototype) {
+    hookIframeInsert(Element.prototype, 'append', -1);
+    hookIframeInsert(Element.prototype, 'prepend', -1);
+    hookIframeInsert(Element.prototype, 'replaceChildren', -1);
+    hookIframeInsert(Element.prototype, 'before', -1);
+    hookIframeInsert(Element.prototype, 'after', -1);
+    hookIframeInsert(Element.prototype, 'replaceWith', -1);
+    hookIframeInsert(Element.prototype, 'insertAdjacentElement', 1);
+    hookInnerHtmlIframePatch(Element.prototype);
+  }
+  if (typeof Document !== 'undefined' && Document.prototype) {
+    hookIframeInsert(Document.prototype, 'append', -1);
+    hookIframeInsert(Document.prototype, 'prepend', -1);
+    hookIframeInsert(Document.prototype, 'replaceChildren', -1);
+  }
+  if (typeof DocumentFragment !== 'undefined' && DocumentFragment.prototype) {
+    hookIframeInsert(DocumentFragment.prototype, 'append', -1);
+    hookIframeInsert(DocumentFragment.prototype, 'prepend', -1);
+    hookIframeInsert(DocumentFragment.prototype, 'replaceChildren', -1);
+  }
 
   function findAccessorGetter(target, prop) {
     let current = target;
@@ -652,34 +854,102 @@ export function buildStealthScript(opts: StealthOptions): string {
     }
   }
 
-  function hookMethod(target, prop, fn) {
+  // Gets an engine-level WebIDL brand check for a prototype without running the
+  // hooked method. Attribute getters perform the native internal-slot check;
+  // event-handler attributes are preferred because reading one is side-effect free.
+  function findNativeBrandCheck(proto) {
+    if (!proto) return null;
+    let names;
+    try { names = Object.getOwnPropertyNames(proto); } catch (e) { return null; }
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < names.length; i++) {
+        const p = names[i];
+        if (pass === 0 && p.indexOf('on') !== 0) continue;
+        if (p === 'constructor') continue;
+        let d;
+        try { d = Object.getOwnPropertyDescriptor(proto, p); } catch (e) { continue; }
+        if (d && typeof d.get === 'function') {
+          const nativeGet = d.get;
+          return function (receiver) { nativeGet.call(receiver); };
+        }
+      }
+    }
+    // Interfaces without attributes (GPU) still perform the same brand check in
+    // a side-effect-free zero-argument operation.
+    try {
+      if (typeof proto.getPreferredCanvasFormat === 'function') {
+        const preferred = proto.getPreferredCanvasFormat;
+        return function (receiver) { preferred.call(receiver); };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function hookMethod(target, prop, fn, options) {
     if (!target) return;
     try {
       const orig = target[prop];
       const origLength = (orig && typeof orig.length === 'number') ? orig.length : 0;
-      const ctor = getReceiverCtor(target);
-      const handler = ctor
-        ? function (...args) {
-            assertReceiver(this, ctor);
-            return fn.apply(this, args);
-          }
-        : fn;
+      const isProto = !!(target && target.constructor && target.constructor.prototype === target);
+      const brandCheck = isProto ? findNativeBrandCheck(target) : null;
+      const ctor = isProto ? target.constructor : getReceiverCtor(target);
+      const ifaceName = (ctor && typeof ctor.name === 'string' && ctor.name) ? ctor.name : '';
+      const isAsync = !!(options && options.async);
+      const failIllegal = function () {
+        if (isAsync) {
+          return Promise.reject(new TypeError("Failed to execute '" + prop + "' on '" + ifaceName + "': Illegal invocation"));
+        }
+        throw new TypeError('Illegal invocation');
+      };
+      let handler = fn;
+      if (brandCheck) {
+        handler = function (...args) {
+          try { brandCheck(this); } catch (e) { return failIllegal(); }
+          return fn.apply(this, args);
+        };
+      } else if (ctor) {
+        handler = function (...args) {
+          if (this === null || this === undefined || !(this instanceof ctor)) return failIllegal();
+          return fn.apply(this, args);
+        };
+      }
       const wrapped = makeNative(handler, prop, origLength);
+      // WebIDL operations on interface prototype objects are enumerable:true
+      // (measured in Chromium: Element.prototype.getBoundingClientRect is
+      // {writable:true, enumerable:true, configurable:true}). A false here is a
+      // descriptor tell that does not need any realm trick to find.
       Object.defineProperty(target, prop, {
         value: wrapped,
         writable: true,
-        enumerable: false,
+        enumerable: true,
         configurable: true,
       });
     } catch (e) {}
   }
 
-  function hookInstanceMethod(obj, prop, fn) {
+  function findMethodTarget(obj, prop) {
+    let current = obj;
+    while (current) {
+      if (Object.prototype.hasOwnProperty.call(current, prop)) return current;
+      try {
+        current = Object.getPrototypeOf(current);
+      } catch (e) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function hookInstanceMethod(obj, prop, fn, options) {
     if (!obj) return;
     try {
-      const proto = Object.getPrototypeOf(obj);
-      const target = proto && Object.prototype.hasOwnProperty.call(proto, prop) ? proto : obj;
-      hookMethod(target, prop, fn);
+      // Hook the prototype that actually owns the method (not the instance and
+      // not a subclass that merely inherits it), so instance own-property checks
+      // stay empty and the descriptor matches native WebIDL shape. A method the
+      // browser does not expose is never created: adding an absent API is itself
+      // a fingerprint tell.
+      const target = findMethodTarget(obj, prop);
+      if (target) hookMethod(target, prop, fn, options);
     } catch (e) {}
   }
 
@@ -707,28 +977,129 @@ export function buildStealthScript(opts: StealthOptions): string {
     } catch (e) {}
   }
 
+  // --- Virtual WebIDL instances ---
+  // Browser interfaces keep their values in prototype getters and leave instances with
+  // zero own properties. A spoofed object literal (props on the instance, Object.prototype)
+  // is trivially different from a native one by Object.getOwnPropertyNames and instanceof.
+  // These helpers put per-instance values in a WeakMap and patch the native prototype
+  // accessors once, so a virtual instance has the real prototype, tag, and own-property shape.
+  const virtualFields = new WeakMap();
+  const virtualPatched = new WeakMap();
+
+  function markVirtualPatched(proto, prop) {
+    let done = virtualPatched.get(proto);
+    if (!done) { done = {}; virtualPatched.set(proto, done); }
+    if (done[prop]) return false;
+    done[prop] = true;
+    return true;
+  }
+
+  function patchVirtualGetter(proto, prop) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || typeof desc.get !== 'function') return false;
+      if (!markVirtualPatched(proto, prop)) return true;
+      const origGet = desc.get;
+      const origSet = typeof desc.set === 'function' ? desc.set : undefined;
+      const wrappedGet = makeNative(function get() {
+        const store = virtualFields.get(this);
+        if (store && Object.prototype.hasOwnProperty.call(store, prop)) return store[prop];
+        return origGet.call(this);
+      }, 'get ' + prop, 0);
+      let wrappedSet = origSet;
+      if (origSet) {
+        wrappedSet = makeNative(function set(v) {
+          const store = virtualFields.get(this);
+          if (store) { store[prop] = v; return; }
+          return origSet.call(this, v);
+        }, 'set ' + prop, 1);
+      }
+      Object.defineProperty(proto, prop, {
+        get: wrappedGet,
+        set: wrappedSet,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function patchVirtualMethod(proto, prop, impl) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (!desc || typeof desc.value !== 'function') return false;
+      if (!markVirtualPatched(proto, prop)) return true;
+      const orig = desc.value;
+      const wrapped = makeNative(function () {
+        if (virtualFields.has(this)) return impl.apply(this, arguments);
+        return orig.apply(this, arguments);
+      }, prop, orig.length);
+      Object.defineProperty(proto, prop, {
+        value: wrapped,
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  let virtualEventTargetPatched = false;
+  function patchVirtualEventTarget() {
+    if (virtualEventTargetPatched) return;
+    virtualEventTargetPatched = true;
+    try {
+      if (typeof EventTarget === 'undefined' || !EventTarget.prototype) return;
+      const proto = EventTarget.prototype;
+      const methods = ['addEventListener', 'removeEventListener', 'dispatchEvent'];
+      for (let i = 0; i < methods.length; i++) {
+        const name = methods[i];
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (!desc || typeof desc.value !== 'function') continue;
+        const orig = desc.value;
+        const wrapped = makeNative(function () {
+          if (virtualFields.has(this)) return name === 'dispatchEvent' ? true : undefined;
+          return orig.apply(this, arguments);
+        }, name, orig.length);
+        Object.defineProperty(proto, name, {
+          value: wrapped,
+          writable: desc.writable,
+          enumerable: desc.enumerable,
+          configurable: desc.configurable,
+        });
+      }
+    } catch (e) {}
+  }
+
+  function getInterfaceProto(name) {
+    try {
+      if (typeof globalThis !== 'undefined' && globalThis[name] && globalThis[name].prototype) return globalThis[name].prototype;
+    } catch (e) {}
+    return null;
+  }
+
+  function makeVirtualInstance(proto, values, methods) {
+    try {
+      if (!proto) return null;
+      const keys = Object.keys(values || {});
+      for (let i = 0; i < keys.length; i++) {
+        if (!patchVirtualGetter(proto, keys[i])) return null;
+      }
+      if (methods) {
+        const methodNames = Object.keys(methods);
+        for (let i = 0; i < methodNames.length; i++) {
+          if (!patchVirtualMethod(proto, methodNames[i], methods[methodNames[i]])) return null;
+        }
+      }
+      const obj = Object.create(proto);
+      virtualFields.set(obj, Object.assign({}, values));
+      return obj;
+    } catch (e) { return null; }
+  }
+
   // --- Client Hints: full navigator.userAgentData ---
   // TODO(engine-parity): Navigator.prototype.userAgentData
-  const getHighEntropyValuesFn = makeNative(async function getHighEntropyValues(hints) {
-    return {
-      brands: CFG.brands,
-      mobile: isMobile,
-      platform: CFG.uaPlatform,
-      platformVersion: CFG.platformVersion,
-      architecture: CFG.architecture,
-      bitness: CFG.bitness,
-      wow64: false,
-      model: CFG.model,
-      fullVersionList: CFG.fullVersionList,
-      formFactors: isMobile ? ['mobile'] : ['desktop'],
-    };
-  }, 'getHighEntropyValues', 1);
-
-  const toJSONFn = makeNative(function toJSON() {
-    return { brands: CFG.brands, mobile: isMobile, platform: CFG.uaPlatform };
-  }, 'toJSON', 0);
-
-  const uaData = {
+  const uaHighEntropyValues = {
     brands: CFG.brands,
     mobile: isMobile,
     platform: CFG.uaPlatform,
@@ -739,8 +1110,31 @@ export function buildStealthScript(opts: StealthOptions): string {
     model: CFG.model,
     fullVersionList: CFG.fullVersionList,
     formFactors: isMobile ? ['mobile'] : ['desktop'],
-    getHighEntropyValues: getHighEntropyValuesFn,
-    toJSON: toJSONFn,
+  };
+  const uaHighEntropyImpl = function getHighEntropyValues(hints) {
+    return Promise.resolve(uaHighEntropyValues);
+  };
+  const uaToJSONImpl = function toJSON() {
+    return { brands: CFG.brands, mobile: isMobile, platform: CFG.uaPlatform };
+  };
+  const uaDataProto = getInterfaceProto('NavigatorUAData');
+  const uaData = (uaDataProto && makeVirtualInstance(
+    uaDataProto,
+    { brands: CFG.brands, mobile: isMobile, platform: CFG.uaPlatform },
+    { getHighEntropyValues: uaHighEntropyImpl, toJSON: uaToJSONImpl }
+  )) || {
+    brands: CFG.brands,
+    mobile: isMobile,
+    platform: CFG.uaPlatform,
+    platformVersion: CFG.platformVersion,
+    architecture: CFG.architecture,
+    bitness: CFG.bitness,
+    wow64: false,
+    model: CFG.model,
+    fullVersionList: CFG.fullVersionList,
+    formFactors: isMobile ? ['mobile'] : ['desktop'],
+    getHighEntropyValues: makeNative(uaHighEntropyImpl, 'getHighEntropyValues', 1),
+    toJSON: makeNative(uaToJSONImpl, 'toJSON', 0),
   };
 
   // Same stand-down as canvas and deviceMemory, for the same measured reason.
@@ -1099,18 +1493,8 @@ export function buildStealthScript(opts: StealthOptions): string {
         });
       }
 
-      // navigator.permissions.query consistent with sensor constructors
-      // TODO(engine-parity: sensors)
-      if (typeof navigator !== 'undefined' && navigator.permissions && typeof navigator.permissions.query === 'function') {
-        const origPermQuery = navigator.permissions.query;
-        const sensorNames = { accelerometer: true, gyroscope: true, magnetometer: true };
-        navigator.permissions.query = makeNative(function(desc) {
-          if (desc && sensorNames[desc.name]) {
-            return Promise.resolve({ state: 'granted', onchange: null });
-          }
-          return origPermQuery.call(this, desc);
-        }, 'query', 1);
-      }
+      // Sensor permissions are answered by the permissions.query hook below so
+      // they share one prototype-level hook instead of an own property here.
     }
   }
 
@@ -1130,15 +1514,22 @@ export function buildStealthScript(opts: StealthOptions): string {
   // --- permissions.query ---
   // TODO(engine-parity): navigator.permissions.query
   if (typeof navigator !== 'undefined' && navigator.permissions && navigator.permissions.query) {
-    const origQuery = navigator.permissions.query.bind(navigator.permissions);
+    const origQuery = navigator.permissions.query;
+    const sensorPermissionNames = { accelerometer: true, gyroscope: true, magnetometer: true };
     hookInstanceMethod(navigator.permissions, 'query', function query(desc) {
-      return origQuery(desc).then(function (status) {
+      // Call the original with the caller's own this, unbound: a forged
+      // receiver then rejects asynchronously with Illegal invocation just like
+      // the unpatched method, instead of going through a bound real instance.
+      if (isMobile && CFG.sensors && desc && sensorPermissionNames[desc.name]) {
+        return Promise.resolve({ state: 'granted', onchange: null });
+      }
+      return origQuery.call(this, desc).then(function (status) {
         if (desc && desc.name === 'notifications' && status && status.state === 'denied') {
           try { hookGetter(status, 'state', function () { return 'prompt'; }); } catch (e) {}
         }
         return status;
       });
-    });
+    }, { async: true });
   }
 
   // --- Chromium API presence ---
@@ -1465,18 +1856,20 @@ export function buildStealthScript(opts: StealthOptions): string {
   // TODO(engine-parity): speechSynthesis.getVoices
   if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis) {
     const voices = CFG.voices || [];
+    const voiceProto = getInterfaceProto('SpeechSynthesisVoice');
     hookInstanceMethod(window.speechSynthesis, 'getVoices', function getVoices() {
       return voices.map(function(v) {
-        const obj = {
+        const values = {
           default: v.default,
           lang: v.lang,
           localService: v.localService,
           name: v.name,
           voiceURI: v.voiceURI,
         };
-        if (typeof SpeechSynthesisVoice !== 'undefined') {
-          Object.setPrototypeOf(obj, SpeechSynthesisVoice.prototype);
-        }
+        const virtual = voiceProto ? makeVirtualInstance(voiceProto, values) : null;
+        if (virtual) return virtual;
+        const obj = Object.assign({}, values);
+        if (voiceProto) Object.setPrototypeOf(obj, voiceProto);
         return obj;
       });
     });
@@ -1485,28 +1878,32 @@ export function buildStealthScript(opts: StealthOptions): string {
   // TODO(engine-parity): navigator.mediaDevices.enumerateDevices
   if (typeof navigator !== 'undefined' && navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
     const devices = CFG.mediaDevices || [];
+    const deviceProto = getInterfaceProto('MediaDeviceInfo');
+    const deviceToJSON = function toJSON() {
+      const s = virtualFields.get(this) || {};
+      return { deviceId: s.deviceId, kind: s.kind, label: s.label, groupId: s.groupId };
+    };
     hookInstanceMethod(navigator.mediaDevices, 'enumerateDevices', function enumerateDevices() {
       return Promise.resolve(devices.map(function(d) {
-        const obj = {
-          deviceId: d.deviceId,
-          kind: d.kind,
-          label: d.label,
-          groupId: d.groupId,
+        const values = { deviceId: d.deviceId, kind: d.kind, label: d.label, groupId: d.groupId };
+        const virtual = deviceProto ? makeVirtualInstance(deviceProto, values, { toJSON: deviceToJSON }) : null;
+        if (virtual) return virtual;
+        const obj = Object.assign({}, values, {
           toJSON: function() { return { deviceId: d.deviceId, kind: d.kind, label: d.label, groupId: d.groupId }; }
-        };
-        if (typeof MediaDeviceInfo !== 'undefined') {
-          Object.setPrototypeOf(obj, MediaDeviceInfo.prototype);
-        }
+        });
+        if (deviceProto) Object.setPrototypeOf(obj, deviceProto);
         return obj;
       }));
-    });
+    }, { async: true });
   }
 
   // TODO(engine-parity): navigator.getBattery
   if (typeof navigator !== 'undefined') {
+    const batteryProto = getInterfaceProto('BatteryManager');
+    if (batteryProto) patchVirtualEventTarget();
     hookInstanceMethod(navigator, 'getBattery', function getBattery() {
       const isMob = isMobile;
-      const batteryManager = {
+      const values = {
         charging: !isMob,
         chargingTime: isMob ? Infinity : 0,
         dischargingTime: isMob ? 12000 : Infinity,
@@ -1515,15 +1912,17 @@ export function buildStealthScript(opts: StealthOptions): string {
         onchargingtimechange: null,
         ondischargingtimechange: null,
         onlevelchange: null,
+      };
+      const virtual = batteryProto ? makeVirtualInstance(batteryProto, values) : null;
+      if (virtual) return Promise.resolve(virtual);
+      const batteryManager = Object.assign({}, values, {
         addEventListener: function() {},
         removeEventListener: function() {},
         dispatchEvent: function() { return true; },
-      };
-      if (typeof BatteryManager !== 'undefined') {
-        Object.setPrototypeOf(batteryManager, BatteryManager.prototype);
-      }
+      });
+      if (batteryProto) Object.setPrototypeOf(batteryManager, batteryProto);
       return Promise.resolve(batteryManager);
-    });
+    }, { async: true });
   }
 
   // --- WebGPU Interim Surface Hardening ---
@@ -1557,11 +1956,11 @@ export function buildStealthScript(opts: StealthOptions): string {
           Object.setPrototypeOf(adapter, GPUAdapter.prototype);
         }
         return Promise.resolve(adapter);
-      });
+      }, { async: true });
     } else {
       hookInstanceMethod(navigator.gpu, 'requestAdapter', function requestAdapter() {
         return Promise.resolve(undefined);
-      });
+      }, { async: true });
     }
   }
 

@@ -101,10 +101,13 @@ the page's own visible state.
 ### Rich text: `paste`
 
 For editors (ProseMirror, Quill, Slate, Lexical, Google Docs-style surfaces) use
-`paste` instead of `type`: it dispatches a `paste` event carrying a real
-`DataTransfer`, so the editor takes the text **and** the HTML through its own
-paste pipeline in one step. No key stream means no keyflood signature, and the
-operator's OS clipboard is never borrowed, so nothing can be left clobbered.
+`paste` instead of `type`: it inserts the HTML through the browser's own
+editing command (`document.execCommand('insertHTML')`), which runs in the
+browser process and emits trusted `input` events — no synthetic
+`ClipboardEvent` (`isTrusted: false`), no key stream, and the operator's OS
+clipboard is never borrowed. Plain text goes through CDP `Input.insertText`
+(also trusted). If the editing command refuses HTML, the text is inserted with
+`insertText` and the envelope reports `fallbackUsed: true`.
 
 ```javascript
 await app.browser.paste('@4', 'Name\tStatus', {
@@ -113,8 +116,8 @@ await app.browser.paste('@4', 'Name\tStatus', {
 ```
 
 The envelope mirrors `fill`: `pasted` is false on a verified drop, `outcome`
-classifies what landed, and `fallbackUsed: true` means the page had no paste
-listener and the text went in through `insertText` instead.
+classifies what landed, and `verified` is false when the control could not be
+read back.
 
 ## Domain learnings
 

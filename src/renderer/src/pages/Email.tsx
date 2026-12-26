@@ -3,6 +3,8 @@ import { useI18n } from '../i18n';
 import {
   api,
   type EmailAccount,
+  type EmailAttachment,
+  type EmailAttachmentInput,
   type EmailFolder,
   type EmailMessageSummary,
   type EmailMessageDetail,
@@ -10,6 +12,91 @@ import {
   type EmailOutboxItem,
   type ProfileListItem,
 } from '../api';
+
+interface ComposerAttachment extends EmailAttachmentInput {
+  size: number;
+}
+
+const ATTACHMENT_MAX_BYTES = 15 * 1024 * 1024;
+const SYSTEM_FOLDERS: Record<string, true> = {
+  INBOX: true,
+  SENT: true,
+  DRAFTS: true,
+  TRASH: true,
+  JUNK: true,
+  SPAM: true,
+  ARCHIVE: true,
+};
+
+function formatAttachmentSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function estimateBase64Size(base64: string): number {
+  if (!base64) return 0;
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  // Renderer tsconfig targets pre-ES2024 lib, so Promise.withResolvers is not in scope here.
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function downloadAttachment(att: EmailAttachment): void {
+  try {
+    const binary = atob(att.contentBase64 || '');
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const blob = new Blob([bytes], { type: att.contentType || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = att.filename || 'attachment';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch {
+    // Malformed base64: nothing safe to hand to the OS download path.
+  }
+}
+
+function extractEmailAddress(value: string): string {
+  const angle = value.match(/<([^<>]+)>/);
+  if (angle) return angle[1].trim();
+  const plain = value.match(/[^\s<>()]+@[^\s<>()]+/);
+  return plain ? plain[0] : value.trim();
+}
+
+/**
+ * Sandboxed HTML document for email bodies. CSP blocks scripts and remote images by default;
+ * the iframe also carries `sandbox` (empty) so same-origin access and top navigation are denied.
+ */
+function buildSafeHtmlDoc(html: string, allowRemoteImages: boolean): string {
+  const imgSources = allowRemoteImages ? 'data: https: http:' : 'data:';
+  const csp = `default-src 'none'; script-src 'none'; img-src ${imgSources}; style-src 'unsafe-inline'; font-src data:; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'`;
+  const styles = 'html,body{margin:0;padding:0}body{padding:12px;font:14px/1.55 system-ui,-apple-system,Segoe UI,sans-serif;color:#111;background:#fff;word-break:break-word}img{max-width:100%;height:auto}a{color:inherit}blockquote{margin:8px 0;padding-left:12px;border-left:3px solid #ddd}';
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${csp}"><style>${styles}</style></head><body>${html}</body></html>`;
+}
+
+function buildQuotedReplyBody(msg: EmailMessageDetail, signature?: string | null): string {
+  const sig = signature ? `\n\n-- \n${signature}` : '';
+  const quote = `\n\n--- On ${msg.date}, ${msg.from} wrote: ---\n> ${(msg.body || '').split('\n').join('\n> ')}`;
+  return `${sig}${quote}`;
+}
 
 export function Email(): JSX.Element {
   const { t } = useI18n();
@@ -38,6 +125,14 @@ export function Email(): JSX.Element {
   const [selectedMessage, setSelectedMessage] = useState<EmailMessageDetail | null>(null);
   const [extractedCodes, setExtractedCodes] = useState<string[]>([]);
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  // Safe HTML view, attachment/message/folder actions
+  const [showHtmlBody, setShowHtmlBody] = useState(true);
+  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
+  const [moveTarget, setMoveTarget] = useState('');
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [folderBusy, setFolderBusy] = useState(false);
 
   // Loading & Error states
   const [loadingAccounts, setLoadingAccounts] = useState(false);
@@ -75,6 +170,7 @@ export function Email(): JSX.Element {
   const [composerIsHtml, setComposerIsHtml] = useState(false);
   const [composerInReplyTo, setComposerInReplyTo] = useState<string | undefined>(undefined);
   const [composerReferences, setComposerReferences] = useState<string[] | undefined>(undefined);
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
   const [composerSending, setComposerSending] = useState(false);
   const [composerSavingDraft, setComposerSavingDraft] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
@@ -150,6 +246,8 @@ export function Email(): JSX.Element {
     setError(null);
     setSelectedMessage(null);
     setExtractedCodes([]);
+    setAllowRemoteImages(false);
+    setShowHtmlBody(true);
 
     try {
       if (isOutboxView) {
@@ -199,6 +297,9 @@ export function Email(): JSX.Element {
   const loadMessage = useCallback(async (accountId: string, uid: string, folderName: string) => {
     setLoadingMessage(true);
     setError(null);
+    setShowHtmlBody(true);
+    setAllowRemoteImages(false);
+    setMoveTarget('');
     try {
       const res = await api.emailMessageRead(accountId, folderName, uid);
       if (res.code === 0 && res.data) {
@@ -240,6 +341,111 @@ export function Email(): JSX.Element {
       if (selectedMessage && selectedMessage.uid === uid) {
         setSelectedMessage({ ...selectedMessage, [flag]: nextValue });
       }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (!selectedAccountId) return;
+    const name = newFolderName.trim();
+    if (!name) return;
+    setFolderBusy(true);
+    setError(null);
+    try {
+      const res = await api.emailFolderCreate(selectedAccountId, name);
+      if (res.code === 0) {
+        setCreatingFolder(false);
+        setNewFolderName('');
+        await loadFolders(selectedAccountId);
+        setIsOutboxView(false);
+        setIsDraftsView(false);
+        setSelectedFolder(name);
+      } else {
+        setError(res.msg || 'Failed to create folder');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const handleDeleteFolder = async (folder: string) => {
+    if (!selectedAccountId) return;
+    const prompt = t('email.deleteFolderConfirm') || 'Delete this folder and its cached messages?';
+    if (!window.confirm(`${prompt}\n${folder}`)) return;
+    setFolderBusy(true);
+    setError(null);
+    try {
+      const res = await api.emailFolderDelete(selectedAccountId, folder);
+      if (res.code !== 0) {
+        setError(res.msg || 'Failed to delete folder');
+        return;
+      }
+      if (selectedFolder === folder) {
+        setIsOutboxView(false);
+        setIsDraftsView(false);
+        setSelectedFolder('INBOX');
+      } else {
+        await loadFolders(selectedAccountId);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFolderBusy(false);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (!selectedAccountId) return;
+    setError(null);
+    try {
+      const res = await api.emailFolderMarkAllRead(selectedAccountId, selectedFolder);
+      if (res.code !== 0) {
+        setError(res.msg || 'Failed to mark folder read');
+        return;
+      }
+      await loadFolders(selectedAccountId);
+      await loadContent(selectedAccountId);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMoveSelected = async () => {
+    if (!selectedAccountId || !selectedMessage || !moveTarget) return;
+    setError(null);
+    try {
+      const res = await api.emailMessageMove(selectedAccountId, selectedFolder, selectedMessage.uid, moveTarget);
+      if (res.code !== 0) {
+        setError(res.msg || 'Failed to move message');
+        return;
+      }
+      setMoveTarget('');
+      setSelectedMessage(null);
+      setExtractedCodes([]);
+      await loadFolders(selectedAccountId);
+      await loadContent(selectedAccountId);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDeleteSelected = async () => {
+    if (!selectedAccountId || !selectedMessage) return;
+    if (!window.confirm(t('email.deleteMessageConfirm') || 'Delete this message?')) return;
+    setError(null);
+    try {
+      const res = await api.emailMessageDelete(selectedAccountId, selectedFolder, selectedMessage.uid);
+      if (res.code !== 0) {
+        setError(res.msg || 'Failed to delete message');
+        return;
+      }
+      setSelectedMessage(null);
+      setExtractedCodes([]);
+      await loadFolders(selectedAccountId);
+      await loadContent(selectedAccountId);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -375,6 +581,41 @@ export function Email(): JSX.Element {
   };
 
   // Composer Actions
+  const composerAttachmentInputs = (): EmailAttachmentInput[] =>
+    composerAttachments.map(({ filename, contentType, contentBase64 }) => ({ filename, contentType, contentBase64 }));
+
+  const handlePickAttachments = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    setComposerError(null);
+    const next: ComposerAttachment[] = [];
+    for (const file of files) {
+      if (file.size > ATTACHMENT_MAX_BYTES) {
+        setComposerError(`${file.name}: max ${formatAttachmentSize(ATTACHMENT_MAX_BYTES)}`);
+        continue;
+      }
+      try {
+        const contentBase64 = await readFileAsBase64(file);
+        next.push({
+          filename: file.name,
+          contentType: file.type || 'application/octet-stream',
+          size: file.size,
+          contentBase64,
+        });
+      } catch (err: unknown) {
+        setComposerError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (next.length > 0) {
+      setComposerAttachments((prev) => [...prev, ...next].slice(0, 20));
+    }
+  };
+
+  const removeComposerAttachment = (index: number) => {
+    setComposerAttachments((prev) => prev.filter((_, i) => i !== index));
+  };
+
   const openNewComposer = () => {
     setComposerDraftId(null);
     setComposerTo('');
@@ -385,6 +626,7 @@ export function Email(): JSX.Element {
     setComposerBodyText(sig);
     setComposerBodyHtml('');
     setComposerIsHtml(false);
+    setComposerAttachments([]);
     setComposerInReplyTo(undefined);
     setComposerReferences(undefined);
     setComposerError(null);
@@ -394,23 +636,52 @@ export function Email(): JSX.Element {
 
   const openReplyComposer = (msg: EmailMessageDetail) => {
     setComposerDraftId(null);
-    // Extract clean email address from "Name <user@domain>"
-    const emailMatch = msg.from.match(/<([^>]+)>/);
-    const replyTo = emailMatch ? emailMatch[1] : msg.from;
     const sub = msg.subject.toLowerCase().startsWith('re:') ? msg.subject : `Re: ${msg.subject}`;
-    const sig = selectedAccount?.signature ? `\n\n-- \n${selectedAccount.signature}` : '';
-    const quote = `\n\n--- On ${msg.date}, ${msg.from} wrote: ---\n> ${(msg.body || '').split('\n').join('\n> ')}`;
-
-    setComposerTo(replyTo);
+    setComposerTo(extractEmailAddress(msg.from));
     setComposerCc('');
     setComposerBcc('');
     setComposerSubject(sub);
-    setComposerBodyText(`${sig}${quote}`);
+    setComposerBodyText(buildQuotedReplyBody(msg, selectedAccount?.signature));
     setComposerBodyHtml('');
     setComposerIsHtml(false);
+    setComposerAttachments([]);
     // Thread by RFC 5322 Message-ID, never the IMAP UID (folder-scoped number, unusable as In-Reply-To).
     setComposerInReplyTo(msg.messageId);
-    setComposerReferences(msg.messageId ? [msg.messageId] : undefined);
+    const refs = [...(msg.references ?? []), ...(msg.messageId ? [msg.messageId] : [])];
+    setComposerReferences(refs.length > 0 ? refs : undefined);
+    setComposerError(null);
+    setComposerNotice(null);
+    setShowComposer(true);
+  };
+
+  const openReplyAllComposer = (msg: EmailMessageDetail) => {
+    setComposerDraftId(null);
+    const own = (selectedAccount?.email || '').toLowerCase();
+    const toList: string[] = [];
+    const ccList: string[] = [];
+    const seen = new Set<string>();
+    const addRecipient = (raw: string, list: string[]) => {
+      const addr = extractEmailAddress(raw);
+      const key = addr.toLowerCase();
+      if (!addr || key === own || seen.has(key)) return;
+      seen.add(key);
+      list.push(addr);
+    };
+    addRecipient(msg.from, toList);
+    for (const addr of msg.to ?? []) addRecipient(addr, toList);
+    for (const addr of msg.cc ?? []) addRecipient(addr, ccList);
+    const sub = msg.subject.toLowerCase().startsWith('re:') ? msg.subject : `Re: ${msg.subject}`;
+    setComposerTo(toList.join(', '));
+    setComposerCc(ccList.join(', '));
+    setComposerBcc('');
+    setComposerSubject(sub);
+    setComposerBodyText(buildQuotedReplyBody(msg, selectedAccount?.signature));
+    setComposerBodyHtml('');
+    setComposerIsHtml(false);
+    setComposerAttachments([]);
+    setComposerInReplyTo(msg.messageId);
+    const refs = [...(msg.references ?? []), ...(msg.messageId ? [msg.messageId] : [])];
+    setComposerReferences(refs.length > 0 ? refs : undefined);
     setComposerError(null);
     setComposerNotice(null);
     setShowComposer(true);
@@ -429,6 +700,7 @@ export function Email(): JSX.Element {
     setComposerBodyText(`${sig}${fwdBody}`);
     setComposerBodyHtml('');
     setComposerIsHtml(false);
+    setComposerAttachments([]);
     setComposerInReplyTo(undefined);
     setComposerReferences(undefined);
     setComposerError(null);
@@ -448,6 +720,16 @@ export function Email(): JSX.Element {
     setComposerBodyText(d.bodyText || d.body_text || '');
     setComposerBodyHtml(d.bodyHtml || d.body_html || '');
     setComposerIsHtml(Boolean(d.bodyHtml || d.body_html));
+    setComposerAttachments(
+      Array.isArray(d.attachments)
+        ? d.attachments.map((a) => ({
+            filename: a.filename,
+            contentType: a.contentType,
+            contentBase64: a.contentBase64,
+            size: estimateBase64Size(a.contentBase64),
+          }))
+        : []
+    );
     setComposerInReplyTo(d.inReplyTo || d.in_reply_to || undefined);
     setComposerReferences(d.inReplyTo || d.in_reply_to ? [d.inReplyTo || d.in_reply_to!] : undefined);
     setComposerError(null);
@@ -464,6 +746,7 @@ export function Email(): JSX.Element {
       const toList = composerTo.split(',').map((s) => s.trim()).filter(Boolean);
       const ccList = composerCc ? composerCc.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
       const bccList = composerBcc ? composerBcc.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+      const attachments = composerAttachmentInputs();
 
       const res = await api.emailDraftSave(selectedAccountId, {
         id: composerDraftId || undefined,
@@ -474,6 +757,7 @@ export function Email(): JSX.Element {
         bodyText: composerBodyText,
         bodyHtml: composerIsHtml ? composerBodyHtml : undefined,
         inReplyTo: composerInReplyTo,
+        attachments: attachments.length > 0 ? attachments : undefined,
       });
 
       if (res.code === 0 && res.data) {
@@ -521,6 +805,7 @@ export function Email(): JSX.Element {
         setComposerSending(false);
         return;
       }
+      const attachments = composerAttachmentInputs();
 
       const res = await api.emailSend(selectedAccountId, {
         to: toList,
@@ -531,6 +816,7 @@ export function Email(): JSX.Element {
         html: composerIsHtml && composerBodyHtml ? composerBodyHtml : undefined,
         inReplyTo: composerInReplyTo,
         references: composerReferences,
+        attachments: attachments.length > 0 ? attachments : undefined,
       });
 
       if (res.code === 0) {
@@ -538,6 +824,7 @@ export function Email(): JSX.Element {
         if (composerDraftId) {
           void api.emailDraftDelete(selectedAccountId, composerDraftId);
         }
+        setComposerAttachments([]);
         setShowComposer(false);
         // Refresh folders & content
         void loadFolders(selectedAccountId);
@@ -714,10 +1001,54 @@ export function Email(): JSX.Element {
 
         {/* Column 2: Folder Sidebar + Unread Counts */}
         <div style={{ backgroundColor: 'var(--surface-1)', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: '13px' }}>
-            {t('email.folders') || 'Folders'}
+          <div style={{ padding: '10px 10px 10px 14px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: '13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>{t('email.folders') || 'Folders'}</span>
+            <button
+              type="button"
+              onClick={() => { setCreatingFolder(true); setNewFolderName(''); }}
+              disabled={!selectedAccountId || folderBusy}
+              title={t('email.newFolder') || 'New folder'}
+              aria-label={t('email.newFolder') || 'New folder'}
+              style={{ background: 'none', border: 'none', color: 'var(--accent)', cursor: 'pointer', fontSize: '17px', lineHeight: 1, padding: '0 4px' }}
+            >
+              +
+            </button>
           </div>
           <div style={{ flex: 1, overflowY: 'auto', padding: '8px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {creatingFolder && selectedAccountId ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginBottom: '6px' }}>
+                <input
+                  autoFocus
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') void handleCreateFolder();
+                    if (e.key === 'Escape') { setCreatingFolder(false); setNewFolderName(''); }
+                  }}
+                  placeholder={t('email.folderNamePlaceholder') || 'Folder name'}
+                  style={{ width: '100%', padding: '5px 8px', borderRadius: '4px', border: '1px solid var(--border)', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '12px' }}
+                />
+                <div style={{ display: 'flex', gap: '4px' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm primary"
+                    disabled={folderBusy || !newFolderName.trim()}
+                    onClick={() => void handleCreateFolder()}
+                    style={{ fontSize: '11px' }}
+                  >
+                    {folderBusy ? (t('email.savingDraft') || 'Saving...') : (t('email.createFolder') || 'Create')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => { setCreatingFolder(false); setNewFolderName(''); }}
+                    style={{ fontSize: '11px' }}
+                  >
+                    {t('email.cancel') || 'Cancel'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
             {loadingFolders && folders.length === 0 && (
               <div style={{ padding: '12px', color: 'var(--text-muted)', textAlign: 'center', fontSize: '12px' }}>
                 {t('email.loading') || 'Loading...'}
@@ -744,6 +1075,7 @@ export function Email(): JSX.Element {
                     display: 'flex',
                     justifyContent: 'space-between',
                     alignItems: 'center',
+                    gap: '6px',
                     fontSize: '13px',
                     fontWeight: active ? 600 : 400,
                   }}
@@ -751,20 +1083,36 @@ export function Email(): JSX.Element {
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     📁 {f.name}
                   </span>
-                  {f.unread > 0 && (
-                    <span
-                      style={{
-                        backgroundColor: 'var(--accent)',
-                        color: '#fff',
-                        borderRadius: '10px',
-                        padding: '1px 6px',
-                        fontSize: '11px',
-                        fontWeight: 600,
-                      }}
-                    >
-                      {f.unread}
-                    </span>
-                  )}
+                  <span style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+                    {f.unread > 0 && (
+                      <span
+                        style={{
+                          backgroundColor: 'var(--accent)',
+                          color: '#fff',
+                          borderRadius: '10px',
+                          padding: '1px 6px',
+                          fontSize: '11px',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {f.unread}
+                      </span>
+                    )}
+                    {!SYSTEM_FOLDERS[f.name.toUpperCase()] && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleDeleteFolder(f.name);
+                        }}
+                        title={t('email.delete') || 'Delete'}
+                        aria-label={`${t('email.delete') || 'Delete'} ${f.name}`}
+                        style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: '13px', padding: '0 2px', lineHeight: 1 }}
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
                 </div>
               );
             })}
@@ -828,19 +1176,31 @@ export function Email(): JSX.Element {
                 )}
               </span>
               {selectedAccountId && (
-                <button
-                  onClick={() => void loadContent(selectedAccountId)}
-                  disabled={loadingMessages}
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    color: 'var(--accent)',
-                    cursor: 'pointer',
-                    fontSize: '12px',
-                  }}
-                >
-                  {loadingMessages ? '...' : (t('email.refresh') || 'Refresh')}
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  {!isOutboxView && !isDraftsView && messages.length > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleMarkAllRead()}
+                      disabled={loadingMessages}
+                      style={{ background: 'none', border: 'none', color: 'var(--text-secondary)', cursor: 'pointer', fontSize: '11px', padding: 0 }}
+                    >
+                      ✓ {t('email.markAllRead') || 'Mark all read'}
+                    </button>
+                  ) : null}
+                  <button
+                    onClick={() => void loadContent(selectedAccountId)}
+                    disabled={loadingMessages}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--accent)',
+                      cursor: 'pointer',
+                      fontSize: '12px',
+                    }}
+                  >
+                    {loadingMessages ? '...' : (t('email.refresh') || 'Refresh')}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -1104,23 +1464,56 @@ export function Email(): JSX.Element {
 
         {/* Column 4: Message View & Extracted Codes */}
         <div style={{ backgroundColor: 'var(--surface-1)', borderRadius: '8px', border: '1px solid var(--border)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--border)', fontWeight: 600, fontSize: '14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <span>{t('email.messageView') || 'Message & Extracted Codes'}</span>
             {selectedMessage && (
-              <div style={{ display: 'flex', gap: '8px' }}>
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end' }}>
                 <button
                   className="btn"
                   onClick={() => openReplyComposer(selectedMessage)}
-                  style={{ fontSize: '12px', padding: '4px 10px' }}
+                  style={{ fontSize: '12px', padding: '4px 8px' }}
                 >
                   ↩ {t('email.reply') || 'Reply'}
                 </button>
                 <button
                   className="btn"
+                  onClick={() => openReplyAllComposer(selectedMessage)}
+                  style={{ fontSize: '12px', padding: '4px 8px' }}
+                >
+                  ↩↩ {t('email.replyAll') || 'Reply all'}
+                </button>
+                <button
+                  className="btn"
                   onClick={() => openForwardComposer(selectedMessage)}
-                  style={{ fontSize: '12px', padding: '4px 10px' }}
+                  style={{ fontSize: '12px', padding: '4px 8px' }}
                 >
                   ↪ {t('email.forward') || 'Forward'}
+                </button>
+                <select
+                  value={moveTarget}
+                  onChange={(e) => setMoveTarget(e.target.value)}
+                  aria-label={t('email.moveTo') || 'Move to…'}
+                  style={{ padding: '4px 6px', borderRadius: '4px', border: '1px solid var(--border)', backgroundColor: 'var(--surface-2)', color: 'var(--text)', fontSize: '12px', maxWidth: '110px' }}
+                >
+                  <option value="">{t('email.moveTo') || 'Move to…'}</option>
+                  {folders.filter((f) => f.name !== selectedFolder).map((f) => (
+                    <option key={f.name} value={f.name}>{f.name}</option>
+                  ))}
+                </select>
+                <button
+                  className="btn"
+                  onClick={() => void handleMoveSelected()}
+                  disabled={!moveTarget}
+                  style={{ fontSize: '12px', padding: '4px 8px' }}
+                >
+                  {t('email.move') || 'Move'}
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => void handleDeleteSelected()}
+                  style={{ fontSize: '12px', padding: '4px 8px', color: 'var(--danger)' }}
+                >
+                  {t('email.delete') || 'Delete'}
                 </button>
               </div>
             )}
@@ -1211,22 +1604,88 @@ export function Email(): JSX.Element {
                   </h2>
                   <div style={{ fontSize: '13px', color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <div><strong>From:</strong> {selectedMessage.from}</div>
+                    {selectedMessage.to && selectedMessage.to.length > 0 ? (
+                      <div><strong>{t('email.to') || 'To'}:</strong> {selectedMessage.to.join(', ')}</div>
+                    ) : null}
+                    {selectedMessage.cc && selectedMessage.cc.length > 0 ? (
+                      <div><strong>{t('email.cc') || 'Cc'}:</strong> {selectedMessage.cc.join(', ')}</div>
+                    ) : null}
                     <div><strong>Date:</strong> {selectedMessage.date}</div>
                   </div>
                 </div>
 
-                {/* Message Body */}
-                <div
-                  style={{
-                    fontSize: '14px',
-                    lineHeight: '1.6',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-word',
-                    fontFamily: 'inherit',
-                  }}
-                >
-                  {selectedMessage.body}
-                </div>
+                {/* Attachments */}
+                {selectedMessage.attachments && selectedMessage.attachments.length > 0 ? (
+                  <div style={{ border: '1px solid var(--border)', borderRadius: '6px', padding: '10px 12px', backgroundColor: 'var(--surface-2)' }}>
+                    <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-secondary)', textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '8px' }}>
+                      📎 {t('email.attachments') || 'Attachments'} ({selectedMessage.attachments.length})
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {selectedMessage.attachments.map((att, idx) => (
+                        <div key={`${att.filename}-${idx}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '13px' }}>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            <strong>{att.filename}</strong>{' '}
+                            <span style={{ color: 'var(--text-muted)', fontSize: '11px' }}>
+                              {att.contentType} · {formatAttachmentSize(att.size)}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => downloadAttachment(att)}
+                            style={{ flexShrink: 0, fontSize: '12px' }}
+                          >
+                            {t('email.download') || 'Download'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {/* Message Body: sandboxed HTML when available, plain-text fallback */}
+                {selectedMessage.html && showHtmlBody ? (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                      <button type="button" className="btn btn-sm" onClick={() => setShowHtmlBody(false)} style={{ fontSize: '12px' }}>
+                        {t('email.showPlainText') || 'Plain text'}
+                      </button>
+                      <button type="button" className="btn btn-sm" onClick={() => setAllowRemoteImages((v) => !v)} style={{ fontSize: '12px' }}>
+                        {allowRemoteImages
+                          ? (t('email.blockRemoteImages') || 'Block remote images')
+                          : (t('email.showRemoteImages') || 'Show remote images')}
+                      </button>
+                    </div>
+                    <iframe
+                      title={selectedMessage.subject || 'Email content'}
+                      sandbox=""
+                      referrerPolicy="no-referrer"
+                      srcDoc={buildSafeHtmlDoc(selectedMessage.html, allowRemoteImages)}
+                      style={{ width: '100%', minHeight: '420px', border: '1px solid var(--border)', borderRadius: '6px', backgroundColor: '#fff' }}
+                    />
+                  </div>
+                ) : (
+                  <>
+                    {selectedMessage.html ? (
+                      <div>
+                        <button type="button" className="btn btn-sm" onClick={() => setShowHtmlBody(true)} style={{ fontSize: '12px' }}>
+                          {t('email.showHtml') || 'Show HTML'}
+                        </button>
+                      </div>
+                    ) : null}
+                    <div
+                      style={{
+                        fontSize: '14px',
+                        lineHeight: '1.6',
+                        whiteSpace: 'pre-wrap',
+                        wordBreak: 'break-word',
+                        fontFamily: 'inherit',
+                      }}
+                    >
+                      {selectedMessage.body}
+                    </div>
+                  </>
+                )}
               </>
             )}
           </div>
@@ -1666,6 +2125,45 @@ export function Email(): JSX.Element {
                     }}
                   />
                 )}
+              </div>
+
+              <div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                  <label style={{ fontSize: '12px', color: 'var(--text-secondary)' }}>
+                    📎 {t('email.attachments') || 'Attachments'} ({composerAttachments.length})
+                  </label>
+                  <label className="btn btn-sm" style={{ cursor: 'pointer', fontSize: '12px' }}>
+                    {t('email.attachFiles') || 'Attach files'}
+                    <input
+                      type="file"
+                      multiple
+                      onChange={(e) => void handlePickAttachments(e)}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+                </div>
+                {composerAttachments.length > 0 ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {composerAttachments.map((att, idx) => (
+                      <span
+                        key={`${att.filename}-${idx}`}
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border)', backgroundColor: 'var(--surface-2)', fontSize: '12px' }}
+                      >
+                        {att.filename}
+                        <span style={{ color: 'var(--text-muted)' }}>({formatAttachmentSize(att.size)})</span>
+                        <button
+                          type="button"
+                          onClick={() => removeComposerAttachment(idx)}
+                          title={t('email.removeAttachment') || 'Remove attachment'}
+                          aria-label={t('email.removeAttachment') || 'Remove attachment'}
+                          style={{ background: 'none', border: 'none', color: 'var(--danger)', cursor: 'pointer', padding: 0, fontSize: '12px' }}
+                        >
+                          ✕
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '12px' }}>

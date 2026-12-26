@@ -105,6 +105,8 @@ describe('Fury config builder', () => {
       'gpu.webglExtensions', 'gpu.webglParams.UNMASKED_RENDERER_WEBGL', 'gpu.noWebgpuAdapter',
       'audio.sampleRate', 'audio.baseLatency', 'audio.outputLatency', 'fonts', 'fontsHidden',
       'locale.timezone', 'locale.locale', 'noise.canvasSeed', 'noise.audioSeed',
+      'speech.voices', 'mediaDevices.audioInputCount', 'mediaDevices.audioOutputCount',
+      'mediaDevices.videoInputCount',
       'permissions.notifications', 'permissions.geolocation', 'engine.jsHeapSizeLimit',
       'automation.hideTraces', 'webrtc.ipHandlingPolicy', 'battery.level', 'window.profileName',
     ]) {
@@ -115,6 +117,10 @@ describe('Fury config builder', () => {
     expect(read('locale.timezone')).toBe('America/New_York');
     expect(read('navigator.hardwareConcurrency')).toBe(8);
     expect(read('navigator.deviceMemory')).toBe(8);
+    expect((read('speech.voices') as string[]).length).toBeGreaterThan(0);
+    expect(read('mediaDevices.audioInputCount')).toBeGreaterThan(0);
+    expect(read('mediaDevices.audioOutputCount')).toBeGreaterThan(0);
+    expect(read('mediaDevices.videoInputCount')).toBeGreaterThan(0);
     expect(read('screen.width')).toBe(1920);
   });
 });

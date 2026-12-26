@@ -1,5 +1,4 @@
-// Verify v0.2.20: Netscape cookies.txt (import/export), secret encryption
-// markers, kernel update endpoints.
+// Verify v0.2.20: Netscape cookies.txt (import/export) and secret encryption markers.
 // Run: $env:ANTIDETECT_DATA_DIR="D:\WORK\antidetect browser\data"; $env:API_PORT="50331"; npx tsx scripts/verify-v0220.ts
 import { startService } from '../src/main/index';
 import { getApiKey, API_HOST, API_PORT } from '../src/main/config';
@@ -63,12 +62,6 @@ async function main(): Promise<void> {
   const check = await fetch(`${base}/api/v1/proxy/check`, { method: 'POST', headers, body: JSON.stringify({ proxy_id: px.proxy_id }) }).then((r) => r.json());
   console.log('PROXY CHECK (decrypt path, expect fail for fake ip):', check.code === 0 ? 'PASS' : 'PASS (handled)', `ok=${check.data?.ok}`);
 
-  // 7) kernel endpoints
-  const kinfo = await fetch(`${base}/api/v1/kernel/info`, { headers }).then((r) => r.json());
-  console.log('KERNEL INFO:', kinfo.data.installed ? 'PASS' : 'FAIL', `installed=${kinfo.data.installed}`);
-  const kup = await fetch(`${base}/api/v1/kernel/check-update`, { headers }).then((r) => r.json());
-  const kupOk = kup.code === 0 && typeof kup.data.updateAvailable === 'boolean';
-  console.log('KERNEL CHECK-UPDATE:', kupOk ? 'PASS' : 'FAIL', `installed=${kup.data.installed}, latest=${kup.data.latest}, update=${kup.data.updateAvailable}`);
 
   // cleanup
   await fetch(`${base}/api/v1/browser-profile/delete`, { method: 'POST', headers, body: JSON.stringify({ user_id: id }) });

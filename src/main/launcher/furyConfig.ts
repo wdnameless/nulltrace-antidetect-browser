@@ -15,25 +15,13 @@ import type { LaunchConfig } from '../profiles/profileManager';
 import { EXTENDED_FINGERPRINT_CATALOG } from '../fingerprints/catalog';
 import { deriveHardwareVector } from '../fingerprints/derivation';
 import { resolveFontConfig } from '../fingerprints/fonts';
+import { WEBGL_EXTENSIONS } from '../fingerprints/webglExtensions';
+import { getSyntheticMediaDevices, getSyntheticVoicePool } from '../proxy/stealthNoise';
 import type { LogicalPlatform } from '../proxy/stealthInjection';
+import { FURY_CHROME_MAJOR } from '../engines/engineLayout';
 
-const CHROME_MAJOR = 159;
+const CHROME_MAJOR = FURY_CHROME_MAJOR;
 const CHROME_FULL_VERSION = '159.0.0.0';
-const WEBGL_EXTENSIONS = [
-  'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_clip_control',
-  'EXT_color_buffer_half_float', 'EXT_depth_clamp', 'EXT_float_blend',
-  'EXT_frag_depth', 'EXT_polygon_offset_clamp', 'EXT_shader_texture_lod',
-  'EXT_texture_compression_bptc', 'EXT_texture_compression_rgtc',
-  'EXT_texture_filter_anisotropic', 'EXT_texture_mirror_clamp_to_edge',
-  'EXT_sRGB', 'OES_element_index_uint', 'OES_fbo_render_mipmap',
-  'OES_standard_derivatives', 'OES_texture_float', 'OES_texture_float_linear',
-  'OES_texture_half_float', 'OES_texture_half_float_linear',
-  'OES_vertex_array_object', 'WEBGL_blend_func_extended',
-  'WEBGL_color_buffer_float', 'WEBGL_compressed_texture_s3tc',
-  'WEBGL_compressed_texture_s3tc_srgb', 'WEBGL_debug_renderer_info',
-  'WEBGL_debug_shaders', 'WEBGL_depth_texture', 'WEBGL_draw_buffers',
-  'WEBGL_lose_context', 'WEBGL_multi_draw', 'WEBGL_polygon_mode',
-];
 
 function uniqueStrings(values: string[]): string[] {
   const seen = new Set<string>();
@@ -74,8 +62,9 @@ export function buildFuryCoreConfig(
       : 'windows';
   const isMac = logicalPlatform === 'macos' || logicalPlatform === 'ios';
   const isLinux = logicalPlatform === 'linux';
+  const isMobile = cfg.stealth?.mobile ?? (logicalPlatform === 'android' || logicalPlatform === 'ios');
   const fontCfg = resolveFontConfig({
-    mobile: cfg.stealth?.mobile ?? (logicalPlatform === 'android' || logicalPlatform === 'ios'),
+    mobile: isMobile,
     logicalPlatform,
     seed: cfg.fingerprintSeed || cfg.fingerprint?.seed,
     fontList: cfg.stealth?.fontList,
@@ -105,6 +94,13 @@ export function buildFuryCoreConfig(
       : `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_FULL_VERSION} Safari/537.36`);
   const vendor = cfg.stealth?.webglVendor || hw.gpuVendor || 'Google Inc. (ANGLE)';
   const renderer = cfg.stealth?.webglRenderer || hw.gpuRenderer || 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))';
+  const voicePool = getSyntheticVoicePool(logicalPlatform, locale);
+  const voiceConfig = isMobile
+    ? { androidVoices: [locale.replace('-', '_')] }
+    : { voices: voicePool.map((voice) => voice.name) };
+  const mediaDevices = getSyntheticMediaDevices(cfg.fingerprintSeed || cfg.fingerprint?.seed || 1, isMobile);
+  const mediaCount = (kind: 'audioinput' | 'audiooutput' | 'videoinput') =>
+    mediaDevices.filter((device) => device.kind === kind).length;
   const scrollbar = isMac ? 0 : 15;
   const chromeDelta = isMac ? 52 : 88;
   const availHeight = Math.max(1, height - (isMac ? 25 : 40));
@@ -129,8 +125,8 @@ export function buildFuryCoreConfig(
       platformVersion: isLinux ? '6.8.0' : isMac ? '15.0.0' : '15.0.0',
       architecture: chArch,
       bitness: '64',
-      model: '',
-      mobile: false,
+      model: cfg.stealth?.model ?? '',
+      mobile: isMobile,
       wow64: false,
       fullVersion: CHROME_FULL_VERSION,
       formFactors: ['Desktop'],
@@ -168,6 +164,12 @@ export function buildFuryCoreConfig(
       noWebgpuAdapter: true,
     },
     audio: { sampleRate: 48000, baseLatency: 0.01, outputLatency: 0.02 },
+    speech: voiceConfig,
+    mediaDevices: {
+      audioInputCount: mediaCount('audioinput'),
+      audioOutputCount: mediaCount('audiooutput'),
+      videoInputCount: mediaCount('videoinput'),
+    },
     // Fury treats a PRESENT `fontsHidden` as a blocklist that wins over `fonts`.
     // Passing [] disabled the allowlist and leaked the host's entire font set into
     // canvas enumeration; passing the resolved wrong-OS list keeps the host's real

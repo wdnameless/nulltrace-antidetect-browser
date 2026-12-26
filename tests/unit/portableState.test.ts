@@ -9,6 +9,12 @@ describe('portable state resolution and data root contract', () => {
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'portable-state-test-'));
+    // `readSettings` falls back to ~/.antidetect/settings.json when portable settings are
+    // absent. Isolate the home directory too; the operator's profile may pin a real data folder.
+    const emptyHome = path.join(tmpDir, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    process.env.HOME = emptyHome;
+    process.env.USERPROFILE = emptyHome;
   });
 
   afterEach(() => {

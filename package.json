@@ -1,6 +1,6 @@
 {
   "name": "antidetect-browser",
-  "version": "0.6.96",
+  "version": "0.6.97",
   "private": true,
   "description": "NullTrace — zero footprint, infinite scale. Personal antidetect browser with an AdsPower-compatible Local API.",
   "workspaces": [
@@ -21,8 +21,9 @@
     "build:mcp": "tsc -p mcp/tsconfig.json",
     "build:main": "tsc -p tsconfig.main.json",
     "build:renderer": "vite build --config src/renderer/vite.config.ts",
-    "prebuild": "npm run build:sdk",
+    "prebuild": "npm run clean:build && npm run build:sdk",
     "build": "npm run build:main && npm run build:renderer && npm run build:mcp",
+    "clean:build": "node scripts/clean-build-output.mjs",
     "copy:prod-deps": "node scripts/copy-prod-deps.mjs",
     "build:sdk": "npm run build --workspace @antidetect/sdk",
     "icon:generate": "node scripts/generate-app-icon.mjs",

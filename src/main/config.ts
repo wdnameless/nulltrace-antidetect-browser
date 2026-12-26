@@ -3,7 +3,6 @@ import * as fs from 'fs';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'util';
-import { findKernelExecutable } from './util/kernelLayout';
 import { getLatestInstalledEngine } from './engines/engineLayout';
 
 // Base directory for app settings (settings.json). Electron sets ANTIDETECT_SETTINGS_DIR
@@ -305,9 +304,9 @@ export function needsFirstRunDataChoice(): boolean {
   // data dir, `profiles/`, `chromium/` and an empty database at import, so their mere
   // existence proves nothing — an earlier revision checked the folders themselves and the
   // prompt never fired. A NON-EMPTY profiles directory is the reliable signal: profile
-  // folders are only created when the operator actually runs a profile. An installed kernel
-  // is deliberately NOT used — a dev checkout leaves an empty `chromium/fingerprint-chromium`
-  // symlink, which would silently suppress the prompt on a fresh install.
+  // folders are only created when the operator actually runs a profile. An installed engine
+  // is deliberately NOT used — a dev checkout leaves an empty `chromium/` folder, which would
+  // silently suppress the prompt on a fresh install.
   const target = resolveDataDir();
   if (hasProfileData(path.join(target, 'profiles'))) return false;
   return true;
@@ -739,43 +738,6 @@ export function targetResourcesDir(): string | null {
 }
 
 /**
- * Directories that may hold the fingerprint-chromium kernel, in priority order:
- * a packaged build ships it under resources/kernel, a dev/portable run keeps it
- * under the data dir.
- *
- * Exported so the executable lookup and the version report read the SAME list —
- * they previously disagreed, and a packaged app therefore launched fine while
- * Settings reported the kernel as missing.
- */
-export function kernelBaseDirs(): string[] {
-  const dirs: string[] = [];
-  // Packaged app: kernel shipped inside resources/kernel (extraResources).
-  const resDir = targetResourcesDir();
-  if (resDir) {
-    dirs.push(path.join(resDir, 'kernel', 'fingerprint-chromium'));
-  }
-  dirs.push(path.join(CHROMIUM_DIR, 'fingerprint-chromium'));
-  return dirs;
-}
-
-/**
- * Locate the patched fingerprint-chromium executable.
- * Priority: CHROMIUM_PATH env -> packaged resources (targetResourcesDir/kernel) -> data dir.
- */
-function findFingerprintChromium(): string | null {
-  // Delegated to `kernelLayout`, which knows all THREE layouts (Windows' payload directory,
-  // Linux's AppImage file, macOS's bundle). This function used to search for `chrome.exe` inside
-  // every subdirectory, which matched Windows only: on Linux the AppImage is a file rather than a
-  // directory, and on macOS the binary is inside `Chromium.app/Contents/MacOS/`. Both fell through
-  // to a hardcoded `'chrome.exe'` and failed to spawn — a kernel installed and unusable.
-  for (const base of kernelBaseDirs()) {
-    const found = findKernelExecutable(base);
-    if (found) return found;
-  }
-  return null;
-}
-
-/**
  * Locate the Camoufox (Firefox) executable under data/chromium/camoufox/extracted/camoufox.exe.
  */
 function findCamoufox(): string | null {
@@ -785,8 +747,11 @@ function findCamoufox(): string | null {
 
 /**
  * Resolve a Chromium/Chrome executable.
- * Priority: CHROMIUM_PATH env -> fingerprint-chromium build -> other builds under data/chromium
- * -> common system paths -> PATH.
+ * Priority: CHROMIUM_PATH env -> Fury engine -> common system Chrome paths -> PATH.
+ *
+ * The abandoned fingerprint-chromium kernel is deliberately not resolved here: its settings
+ * panel, routes and download/update helpers were removed, and a leftover folder under
+ * data/chromium must not silently keep launching the old core.
  */
 export function getChromiumPath(): string {
   if (process.env.CHROMIUM_PATH && process.env.CHROMIUM_PATH.length > 0) {
@@ -795,35 +760,11 @@ export function getChromiumPath(): string {
 
   // Fury is the primary Chromium core once installed. Existing profiles keep
   // pointing at the same user-data-dir, so switching cores preserves cookies and
-  // sessions; the legacy fingerprint-chromium build remains the fallback.
+  // sessions.
   const fury = getLatestInstalledEngine(CHROMIUM_DIR, 'fury');
   if (fury) return fury.executablePath;
 
-  const fingerprintKernel = findFingerprintChromium();
-  if (fingerprintKernel) return fingerprintKernel;
-
   const candidates: string[] = [];
-
-  // A second scan of the kernel dir for a SYSTEM-Chrome-like layout. The pattern is platform-aware
-  // because the extension is not universal: `.exe` on Windows, a bare `chrome`/`chromium` on POSIX.
-  // The original regex was `/…\.exe$/i`, which can never match a macOS or Linux binary.
-  const systemBinary = process.platform === 'win32' ? /^(chrome|chromium|chrome-headless-shell)\.exe$/i : /^(chrome|chromium|chrome-headless-shell|Google Chrome)$/;
-  try {
-    const scan = (dir: string, depth: number): void => {
-      if (depth > 5 || !fs.existsSync(dir)) return;
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          scan(full, depth + 1);
-        } else if (systemBinary.test(entry.name)) {
-          candidates.push(full);
-        }
-      }
-    };
-    scan(CHROMIUM_DIR, 0);
-  } catch {
-    // ignore scan errors
-  }
 
   // The well-known install locations, per platform. These were Windows paths applied to every
   // platform — on macOS they were not merely useless, they made the function return

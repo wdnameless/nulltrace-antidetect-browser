@@ -3,19 +3,29 @@
 // ws endpoint via CLI flags — the service holds the playwright.firefox instance
 // and exposes control through API methods (newPage/navigate/evaluate/title/stop).
 import { firefox, type Browser, type BrowserContext, type Page } from 'playwright';
-import { getCamoucatPath } from '../config';
+import { CHROMIUM_DIR, getCamoucatPath } from '../config';
+import { getLatestInstalledEngine } from '../engines/engineLayout';
+import type { LaunchConfig } from '../profiles/profileManager';
+import { buildCamoucatConfig, buildCamoucatEnv } from './camoucatConfig';
 
-export interface FirefoxStartOptions {
+// resolveLaunchConfig passes the full LaunchConfig straight into startFirefox
+// (browser.ts, preflight.ts); older callers pass only the subset below.
+export type FirefoxStartOptions = Partial<LaunchConfig> & {
   profileId: string;
-  // Partial<LaunchConfig>-compatible: resolveLaunchConfig passes the full
-  // launch config straight into startFirefox (browser.ts, preflight.ts).
-  userDataDir?: string;
-  browserType?: string;
-  proxyServer?: string;
-  proxyAuth?: { username: string; password: string };
-  timezone?: string;
-  lang?: string;
   startUrls?: string[];
+  lang?: string;
+};
+
+/** Major version of the installed Camoucat engine for the claimed Firefox UA. */
+function camoucatMajor(): number {
+  try {
+    const installed = getLatestInstalledEngine(CHROMIUM_DIR, 'camoucat');
+    const match = /^(\d+)/.exec(installed?.version ?? '');
+    if (match) return Number(match[1]);
+  } catch {
+    // Custom CAMOUCAT_PATH or a missing engine dir: use the current Camoucat line.
+  }
+  return 159;
 }
 
 export interface FirefoxPageResult {
@@ -75,11 +85,24 @@ export async function startFirefox(opts: FirefoxStartOptions | Record<string, un
   let launched: Browser | undefined;
   let launchedContext: BrowserContext | undefined;
   try {
+    // Native Camoucat identity: the same profile seed/fingerprint that drives
+    // Fury's persona is mapped onto CAMOU_CONFIG and read by the patched
+    // Firefox in C++, so no JavaScript stealth extension is needed (or loaded)
+    // for Firefox profiles. Persistent user-data-dir keeps cookies/session.
+    const locale = o.lang ?? o.fingerprint?.lang ?? o.stealth?.locale ?? 'en-US';
+    const timezone = o.timezone ?? o.fingerprint?.timezone ?? o.proxyTimezone ?? undefined;
+    const camoucatConfig = buildCamoucatConfig(o, {
+      locale,
+      timezone,
+      firefoxMajor: camoucatMajor(),
+    });
+    const camoucatEnv = buildCamoucatEnv(camoucatConfig, process.env, process.platform);
     const baseOptions = {
       executablePath: executable,
       headless: false,
-      locale: o.lang ?? 'en-US',
-      timezoneId: o.timezone ?? undefined,
+      locale,
+      timezoneId: timezone,
+      env: camoucatEnv,
       proxy: o.proxyServer
         ? {
             server: o.proxyServer,

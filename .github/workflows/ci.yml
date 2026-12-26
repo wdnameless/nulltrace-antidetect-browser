@@ -191,8 +191,56 @@ jobs:
           const header = nodeEntry.getData().subarray(0, 8);
           const expected = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]);
           if (!header.equals(expected)) throw new Error('bundled Node is not Mach-O arm64');
+          const nativeAddons = names.filter((n) => n.endsWith('.node'));
+          if (nativeAddons.length > 0) {
+            throw new Error(`archive contains host-native .node addons: ${nativeAddons.slice(0, 5).join(', ')}`);
+          }
           console.log(`verified ${archive} (${(fs.statSync(archive).size / 1024 / 1024).toFixed(1)} MB)`);
           NODE
+
+      # Run the packaged backend with the runner's Node (the bundled runtime is
+      # arm64 macOS and cannot execute on Ubuntu) to catch layout/path/MCP
+      # regressions before the tag is published.
+      - name: Smoke-test the extracted web archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          ROOT="NullTrace-${VERSION}-web-macos-arm64"
+          WORK=$(mktemp -d)
+          LOG=$(mktemp)
+          PORT=51999
+          cleanup() {
+            if [ -n "${PID:-}" ]; then kill -TERM "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; fi
+            rm -rf "$WORK" "$LOG"
+          }
+          trap cleanup EXIT
+          unzip -q "dist-release/NullTrace-${VERSION}-web-macos-arm64.zip" -d "$WORK"
+          APP="$WORK/$ROOT"
+          test -x "$APP/node"
+          ANTIDETECT_DATA_DIR="$APP/data" \
+          ANTIDETECT_SETTINGS_DIR="$APP/data" \
+          ANTIDETECT_APP_VERSION="$VERSION" \
+          ANTIDETECT_PACKAGED=1 \
+          API_HOST=127.0.0.1 API_PORT="$PORT" NODE_ENV=production \
+            node "$APP/dist/src/main/index.js" > "$LOG" 2>&1 &
+          PID=$!
+          READY=0
+          for _ in $(seq 1 120); do
+            if curl -fsS --max-time 1 "http://127.0.0.1:${PORT}/ui/key" > "$WORK/ui-key.json" 2>/dev/null; then
+              READY=1; break
+            fi
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "web archive did not become ready"; cat "$LOG"; exit 1
+          fi
+          KEY=$(node -e "console.log(JSON.parse(require('fs').readFileSync('$WORK/ui-key.json','utf8')).data.key)")
+          curl -fsS -H "Authorization: Bearer $KEY" "http://127.0.0.1:${PORT}/status" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(j.code!==0||j.data?.status!=='ok'||j.data?.version!=='${VERSION}'){console.error(s);process.exit(1)}console.log('status ok')})"
+          curl -fsS -H "Authorization: Bearer $KEY" "http://127.0.0.1:${PORT}/api/v1/mcp/status" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);if(j.code!==0||j.data?.running!==true||j.data?.toolCount<1){console.error(s);process.exit(1)}console.log('mcp ok: '+j.data.toolCount+' tools')})"
+          curl -fsS "http://127.0.0.1:${PORT}/" | grep -q '<div id="root">'
+          echo "macOS web archive smoke passed (${VERSION})"
 
       - name: Upload the macOS web artefact
         uses: actions/upload-artifact@v4

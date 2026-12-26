@@ -1,4 +1,15 @@
 # Changelog
+## [0.6.97] - 2026-12-26
+
+### Changed — Fury/Camoucat native stealth, Thunderbird-like mail, legacy kernel removal
+
+- **Fury (Chromium) native persona:** `furyConfig.ts` now maps profile seed/fingerprint to the Fury schema-v1 config: mobile/platform coherence, speech voices (or Android voices), synthetic media-device counts, and full WebGL extension list; Fury launches skip the JavaScript stealth extension entirely so native patches are not overwritten or made page/worker inconsistent.
+- **Camoucat (Firefox) native parity:** new `camoucatConfig.ts` builds `CAMOU_CONFIG_<n>` from the same profile seed/fingerprint (UA/platform/locale/timezone/screen/WebGL/voices/media/geolocation) and launches Camoucat through Playwright's persistent context, preserving profile cookies/sessions.
+- **Stealth hook fallback hardening:** JS hooks for legacy/stock Chromium remain native-shaped: methods live on owning prototypes, WebIDL descriptors match native enumerability, `Function.prototype.toString` returns native source across fresh iframe realms, brand checks throw native `TypeError`s and virtual WebIDL objects keep empty own-property names. New `scripts/probe-stealth-tells.mjs` joins `stealth-parity.yml`.
+- **Thunderbird-like IMAP mail:** recursive MIME parsing returns attachments and headers; `readMessage` keeps recipients/threading; new IMAP folder create/delete, message move/delete, mark-all-read and quoted-argument injection guards; SMTP/drafts support attachments; renderer adds sandboxed HTML rendering (CSP, remote images off by default), attachment download/chips, reply-all, folder/message management. SQLite schema changes are additive (`email_drafts.attachments`, message cache recipient/threading columns).
+- **Legacy fingerprint-chromium removed:** Settings kernel panel, `/api/v1/kernel/*` routes, `kernelAcquire/kernelUpdate/kernelLayout` utilities and obsolete tests are deleted; Chrome resolution is `CHROMIUM_PATH` → Fury → system Chrome → PATH. The legacy fingerprint-chromium is no longer a fallback; `scripts/ensure-kernel.mjs` stays self-contained for the parity CI probe.
+- **Build/release hygiene:** `npm run build` now cleans `dist/` and `mcp/dist/` before compiling (reproducible archives); macOS web bundles strip host-native `.node` addons and are smoke-tested in CI (start server, `/ui/key`, `/status`, MCP status, root HTML); README no longer promises an unpublished Linux AppImage. Portable-state tests isolate `HOME`/`USERPROFILE` so an operator's `~/.antidetect/settings.json` cannot break them.
+
 ## [0.6.96] - 2026-12-26
 
 ### Changed — macOS переходит на install-free web-режим
