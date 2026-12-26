@@ -88,27 +88,20 @@ jobs:
         run: python -m pytest packages/sdk-python/tests -q
 
   release-macos:
-    name: Release macOS portable (Apple Silicon)
-    # Separate job from `release` rather than an extra matrix row: the Windows
-    # job's steps are
-    # Windows-shaped (PowerShell, NSIS, a minisign updater manifest) and mixing
-    # platforms would
-    # put `if: runner.os == ...` guards on every one of them. A parallel job
-    # keeps the Windows
-    # path exactly as it was — which is what its own tests assert — and gives
-    # macOS its own.
+    name: Release macOS web portable (Apple Silicon)
+    # Primary macOS artefact is the install-free local web bundle: compiled
+    # backend/renderer/MCP + pinned arm64 Node + start.command + data/.
+    # No .app and no Apple signing/notarization are involved. Built on
+    # ubuntu-latest because the JS build is platform neutral and vendor-node
+    # verifies the official arm64 Node tarball by SHA-256; this also avoids the
+    # capacity-constrained hosted macOS arm64 queues.
     #
-    # `macos-15-intel` is the x86_64 image; the arm64 app is cross-compiled
-    # with the aarch64-apple-darwin Rust target and the arm64 Node sidecar.
-    # Hosted Apple Silicon runners are capacity-constrained: jobs requesting
-    # `macos-15` sat queued for 15 minutes and were cancelled before allocation
-    # ("The job was not acquired by Runner of type hosted"). Building on Intel
-    # avoids that queue while still producing an ad-hoc signed arm64 bundle;
-    # the verify step checks every Mach-O with lipo and codesign.
+    # The native Tauri .app remains available through probe-macos-kernel.yml
+    # for ad-hoc/notarized builds, but it is no longer the default Mac release.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test, sdk]
-    runs-on: macos-15-intel
-    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -122,109 +115,90 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Setup Rust (arm64 target)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      # The sidecar Node runtime, for the arm64 target triple Tauri expects.
-      # Without this the
-      # shell has no runtime to spawn and the app starts to an error page.
-      - name: Vendor the Node sidecar (arm64)
-        run: node scripts/vendor-node.mjs --target node-aarch64-apple-darwin
-
-      # BEFORE typecheck, and this ordering is the fix: `mcp/src` imports
-      # `@antidetect/sdk`, whose
-      # `dist/` is gitignored and produced only by the SDK's own build. The npm
-      # `pretest` hook
-      # builds it, which is why the test job never noticed — but `typecheck` has
-      # no such hook, so
-      # running it first fails on a clean checkout with "Cannot find module
-      # '@antidetect/sdk'".
-      # Reproduced on a macos-14 runner before fixing.
+      # mcp/src imports @antidetect/sdk, whose dist/ is produced only by the SDK build.
       - name: Build the SDK
         run: npm run build:sdk
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      # Inject the publisher OAuth secret on the runner, before
-      # anything compiles. The value lives only in the repo secret
-      # GDRIVE_CLIENT_SECRET, never in git. It MUST be the secret
-      # paired with SHIPPED_GDRIVE_CLIENT_ID: Google rejects a
-      # foreign secret and a missing one (both measured live).
-      # Skips silently when absent (forks, PRs fall back to
-      # operator credentials in Advanced).
+      # Inject the publisher OAuth secret before compiling. The value lives only
+      # in the repo secret GDRIVE_CLIENT_SECRET; absent on forks, where we build
+      # without it and keep operator credential fallback.
       - name: Inject publisher Google Drive secret
         env:
           GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
-        shell: pwsh
+        shell: bash
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:GDRIVE_CLIENT_SECRET)) {
-            Write-Host 'GDRIVE_CLIENT_SECRET not set; building without a shipped secret.'
-            exit 0
+          node <<'NODE'
+          const fs = require('node:fs');
+          const secret = process.env.GDRIVE_CLIENT_SECRET || '';
+          if (!secret.trim()) {
+            console.log('GDRIVE_CLIENT_SECRET not set; building without a shipped secret.');
+            process.exit(0);
           }
-          $file = 'src/main/config.ts'
-          $text = [IO.File]::ReadAllText($file)
-          # Replace only the empty-string fallback arm; the env-override stays for local builds.
-          $needle = "process.env.SHIPPED_GDRIVE_CLIENT_SECRET || ''"
-          if (-not $text.Contains($needle)) { throw 'Ship-secret injection point not found; refusing to guess.' }
-          $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($env:GDRIVE_CLIENT_SECRET))
-          $replacement = "process.env.SHIPPED_GDRIVE_CLIENT_SECRET || Buffer.from('$b64', 'base64').toString('utf8')"
-          [IO.File]::WriteAllText($file, $text.Replace($needle, $replacement))
-          Write-Host 'Shipped secret injected into the build tree.'
+          const file = 'src/main/config.ts';
+          const text = fs.readFileSync(file, 'utf8');
+          const needle = "process.env.SHIPPED_GDRIVE_CLIENT_SECRET || ''";
+          if (!text.includes(needle)) {
+            throw new Error('Ship-secret injection point not found; refusing to guess.');
+          }
+          const b64 = Buffer.from(secret, 'utf8').toString('base64');
+          const replacement = `process.env.SHIPPED_GDRIVE_CLIENT_SECRET || Buffer.from('${b64}', 'base64').toString('utf8')`;
+          fs.writeFileSync(file, text.replace(needle, replacement), 'utf8');
+          console.log('Shipped secret injected into the build tree.');
+          NODE
 
-      - name: Build backend, renderer and vendored runtime
+      - name: Build backend, renderer, MCP and production dependencies
         run: npm run build && npm run copy:prod-deps
 
-      - name: Unit tests
-        run: npm test
+      - name: Vendor the Node runtime (arm64)
+        run: node scripts/vendor-node.mjs --target node-aarch64-apple-darwin
 
-      # `--bundles app` and NOT `dmg`: a dmg is a distribution container, and
-      # the operator's
-      # chosen form is a folder holding the .app plus its data. `app` produces
-      # exactly that
-      # bundle, which the packaging step below places into the portable layout.
-      - name: Build the app bundle
-        run: npx tauri build --target aarch64-apple-darwin --bundles app
+      - name: Package the macOS web portable
+        run: npm run package:macos-web
 
-      - name: Test Tauri Rust shell
+      - name: Verify the macOS web archive
         run: |
-          # cargo test builds for the Intel host; Tauri's build script checks the
-          # externalBin name for that host triple, so stage the vendored arm64
-          # sidecar under the host name for the test build only.
-          cp src-tauri/binaries/node-aarch64-apple-darwin src-tauri/binaries/node-x86_64-apple-darwin
-          cargo test --manifest-path src-tauri/Cargo.toml
-          rm -f src-tauri/binaries/node-x86_64-apple-darwin
+          node <<'NODE'
+          const fs = require('node:fs');
+          const AdmZip = require('adm-zip');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const archive = `dist-release/NullTrace-${pkg.version}-web-macos-arm64.zip`;
+          if (!fs.existsSync(archive)) throw new Error(`missing ${archive}`);
+          const zip = new AdmZip(archive);
+          const names = zip.getEntries().map((e) => e.entryName.replace(/\\/g, '/'));
+          const root = `NullTrace-${pkg.version}-web-macos-arm64/`;
+          const required = [
+            `${root}node`,
+            `${root}start.command`,
+            `${root}README-FIRST.txt`,
+            `${root}data/.nulltrace-data-root`,
+            `${root}dist/src/main/index.js`,
+            `${root}dist/renderer/index.html`,
+            `${root}dist/node_modules`,
+            `${root}mcp/dist/mcp/src/index.js`,
+          ];
+          for (const suffix of required) {
+            if (!names.some((n) => n === suffix || n.startsWith(`${suffix}/`))) {
+              throw new Error(`archive missing ${suffix}`);
+            }
+          }
+          const entry = (suffix) => zip.getEntry(names.find((n) => n === `${root}${suffix}`));
+          const nodeEntry = entry('node');
+          const startEntry = entry('start.command');
+          const hasExec = (e) => (((e.attr >>> 16) & 0o777) & 0o111) !== 0;
+          if (!hasExec(nodeEntry) || !hasExec(startEntry)) {
+            throw new Error('node/start.command lack executable permission');
+          }
+          const header = nodeEntry.getData().subarray(0, 8);
+          const expected = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0x00, 0x00, 0x01]);
+          if (!header.equals(expected)) throw new Error('bundled Node is not Mach-O arm64');
+          console.log(`verified ${archive} (${(fs.statSync(archive).size / 1024 / 1024).toFixed(1)} MB)`);
+          NODE
 
-      - name: Verify the bundle is pristine and correctly signed
-        run: |
-          APP=$(find src-tauri/target/aarch64-apple-darwin/release/bundle/macos -maxdepth 1 -name '*.app' | head -1)
-          if [ -z "$APP" ]; then echo "::error::no .app was produced"; exit 1; fi
-          echo "bundle: $APP"
-          for bin in "$APP/Contents/MacOS/"*; do
-            [ -f "$bin" ] || continue
-            ARCHS=$(lipo -archs "$bin" 2>&1 || true)
-            case "$ARCHS" in
-              *arm64*) printf '%s -> %s\n' "$(basename "$bin")" "$ARCHS" ;;
-              *) echo "::error::$(basename "$bin") is not arm64: $ARCHS"; exit 1 ;;
-            esac
-          done
-          # Ad-hoc signed by the build (bundle.macOS.signingIdentity = "-"). A
-          # broken signature
-          # here means the app cannot launch on Apple Silicon at all, so it is
-          # checked, not assumed.
-          codesign --verify --deep --strict "$APP" && echo "signature verifies"
-
-      - name: Package the portable layout
-        run: node scripts/package-macos-portable.mjs --app src-tauri/target/aarch64-apple-darwin/release/bundle/macos
-
-      - name: Upload the macOS artefact
+      - name: Upload the macOS web artefact
         uses: actions/upload-artifact@v4
         with:
-          name: NullTrace-macos-arm64
-          path: |
-            dist-release/*macos-arm64*
+          name: NullTrace-web-macos-arm64
+          path: dist-release/*web-macos-arm64*
           if-no-files-found: error
 
   release:
@@ -254,12 +228,11 @@ jobs:
     #   - os: macos-15
     #     platform: mac
     # Both jobs publish to the same release through one publisher here. Waiting
-    # for `release-macos` lets the artifact be downloaded and attached to the
-    # same release; `always()` keeps a failed macOS build from withholding the
-    # Windows updater (the download step tolerates its absence). The macOS job
-    # now runs on `macos-15-intel` and cross-compiles the arm64 bundle because
-    # hosted Apple Silicon runners are capacity-constrained; the artifact is
-    # verified as arm64 before upload.
+    # for `release-macos` lets the web artifact be downloaded and attached to
+    # the same release; `always()` keeps a failed macOS build from withholding
+    # the Windows updater (the download step tolerates its absence). The macOS
+    # job builds the install-free web zip on Ubuntu; no Apple runner queue or
+    # signing certificate is involved.
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test.result == 'success' && needs.sdk.result == 'success'
     needs: [test, sdk, release-macos]
     concurrency:
@@ -465,20 +438,18 @@ jobs:
       # the release root. Without a signing key they are simply absent and the
       # app reports
       # updates as "not configured" — an honest state rather than a failing one.
-      # The macOS artefact, when the macOS job managed to produce one. Both
+      # The macOS web artefact, when the web job managed to produce one. Both
       # artefacts are published from here so a single `action-gh-release` call
       # creates the release once, with every asset and `latest.json` in place.
       #
-      # `continue-on-error` is deliberate: on v0.6.91 GitHub never allocated a
-      # macos-14 runner, and a hard failure here withheld the Windows installer
-      # and the updater manifest from every installed copy over an artefact
-      # that is optional. The release now ships what it has; a later macOS run
-      # can add its zip.
-      - name: Download macOS artefact
+      # `continue-on-error` is deliberate: a hard failure here must not withhold
+      # the Windows installer and updater manifest over an optional macOS
+      # artefact. The release ships what it has.
+      - name: Download macOS web artefact
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: NullTrace-macos-arm64
+          name: NullTrace-web-macos-arm64
           path: dist-release
 
       - name: Publish release assets
@@ -492,5 +463,5 @@ jobs:
             src-tauri/target/release/bundle/nsis/*.exe
             dist-release/latest.json
             dist-release/*.sig
-            dist-release/*macos-arm64*
+            dist-release/*web-macos-arm64*
           fail_on_unmatched_files: false

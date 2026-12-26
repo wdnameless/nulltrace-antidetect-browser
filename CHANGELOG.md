@@ -1,4 +1,15 @@
 # Changelog
+## [0.6.96] - 2026-12-26
+
+### Changed — macOS переходит на install-free web-режим
+
+- **Основной Mac-артефакт — `NullTrace-<version>-web-macos-arm64.zip`.** Внутри папка с arm64 Node runtime, собранными backend, renderer, MCP-сервером, production-зависимостями, `start.command`, `data/` и `README-FIRST.txt`. Это не `.app`: нет установки в `/Applications`, нет Gatekeeper и нотаризации Apple.
+- **Запуск на Mac:** распаковать архив, выполнить `bash start.command` (скрипт сам открывает `http://127.0.0.1:50325`). Данные лежат в `data/` рядом со скриптом; `Ctrl+C` останавливает сервис; `API_PORT=50326` меняет порт. API-ключ печатается в терминале и подхватывается веб-панелью через same-origin `/ui/key`.
+- **CI:** job `release-macos` теперь собирает web-архив на `ubuntu-latest` (JS-сборка платформонезависима; arm64 Node runtime скачивается с проверкой SHA-256), без macOS-раннеров и без сертификата Apple. Windows release job по-прежнему скачивает и прикрепляет этот артефакт к релизу.
+- **Скрипты:** добавлены `npm run package:macos-web` и `npm run build:macos-web`. Нативная Tauri-оболочка macOS остаётся опциональной (probe workflow) и больше не публикуется как основной Mac-релиз.
+- **Ограничения web-режима на Mac:** нет трея, автообновления приложения и защиты экрана от скриншотов; сервер работает, пока открыт `start.command`; обновление — скачать новый архив и перенести `data/`. Fury требует Apple Silicon arm64.
+- **Документация:** README содержит отдельный раздел запуска macOS web-режима; устаревшие инструкции `.app` помечены как опциональная Tauri-сборка.
+
 ## [0.6.95] - 2026-12-24
 
 ### Fixed — macOS portable release restored; stealth detection leaks closed
