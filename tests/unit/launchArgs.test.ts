@@ -183,6 +183,23 @@ describe('launchArgs - buildChromiumArgs composition', () => {
     expect(args[len - 2]).toBe('--custom-override-flag=1');
     expect(args[len - 1]).toBe('--no-first-run');
   });
+
+  it('disables AutomationControlled so --remote-debugging-port=0 does not leak navigator.webdriver', async () => {
+    const args = await buildChromiumArgs({ profileId: 'p', userDataDir: '/tmp/p' });
+    expect(args).toContain('--disable-blink-features=AutomationControlled');
+  });
+
+  it('merges a per-profile --disable-blink-features instead of letting it cancel AutomationControlled', async () => {
+    const args = await buildChromiumArgs({
+      profileId: 'p',
+      userDataDir: '/tmp/p',
+      launch_args: ['--disable-blink-features=CookieDeprecation'],
+    });
+    const blink = args.filter(
+      (a) => a === '--disable-blink-features' || a.startsWith('--disable-blink-features=')
+    );
+    expect(blink).toEqual(['--disable-blink-features=AutomationControlled,CookieDeprecation']);
+  });
 });
 
 // The privacy knobs are only worth having if they reach the command line. Each switch name

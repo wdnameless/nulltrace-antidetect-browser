@@ -1,4 +1,10 @@
 # Changelog
+## [0.6.98] - 2026-12-28
+
+### Fixed — Google sign-in rejected on stock-Chrome fallback
+
+- **`navigator.webdriver` leak closed on stock Chrome.** Without Fury installed, `getChromiumPath()` falls back to system Chrome and `buildChromiumArgs()` starts it with `--remote-debugging-port=0`; Chromium treats port 0 as automation, sets `navigator.webdriver = true`, and Google rejects sign-in with "This browser or app may not be secure". The launcher now passes `--disable-blink-features=AutomationControlled` and merges any per-profile `--disable-blink-features=...` switches into one argument so a profile switch cannot silently drop it. Verified live on Chrome 159: sign-in proceeds past the email step.
+
 ## [0.6.97] - 2026-12-26
 
 ### Changed — Fury/Camoucat native stealth, Thunderbird-like mail, legacy kernel removal

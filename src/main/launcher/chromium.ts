@@ -282,6 +282,12 @@ export async function buildChromiumArgs(
   const args: string[] = [
     `--user-data-dir=${cfg.userDataDir}`,
     '--remote-debugging-port=0',
+    // `--remote-debugging-port=0` enables Blink's AutomationControlled feature in a stock
+    // Chromium, so `navigator.webdriver` becomes true and Google sign-in is rejected with
+    // "This browser or app may not be secure" (verified on Chrome 159). Only the patched
+    // kernel masks webdriver natively, and `getChromiumPath()` falls back to system Chrome
+    // when Fury is not installed.
+    '--disable-blink-features=AutomationControlled',
     '--no-first-run',
     '--no-default-browser-check',
     // Keep session cookies on disk too — logins must survive restarts.
@@ -496,7 +502,30 @@ export async function buildChromiumArgs(
 
   // Per-profile extra switches go LAST so Chromium's last-wins rule lets the
   // user override launcher defaults (parity program: extra-launch-args).
-  return appendProfileArgs(cleanArgs, cfg.launch_args);
+  const withProfile = appendProfileArgs(cleanArgs, cfg.launch_args);
+
+  // Chromium keeps only the last `--disable-blink-features` switch, so a per-profile one
+  // would silently drop AutomationControlled and bring `navigator.webdriver` back.
+  const disabledBlinkFeatures: string[] = [];
+  const finalArgs: string[] = [];
+  let blinkInsertAt = -1;
+  for (const sw of withProfile) {
+    if (sw === '--disable-blink-features' || sw.startsWith('--disable-blink-features=')) {
+      if (blinkInsertAt === -1) blinkInsertAt = finalArgs.length;
+      if (sw.startsWith('--disable-blink-features=')) {
+        for (const feature of sw.slice('--disable-blink-features='.length).split(',')) {
+          const name = feature.trim();
+          if (name && !disabledBlinkFeatures.includes(name)) disabledBlinkFeatures.push(name);
+        }
+      }
+      continue;
+    }
+    finalArgs.push(sw);
+  }
+  if (blinkInsertAt !== -1) {
+    finalArgs.splice(blinkInsertAt, 0, `--disable-blink-features=${disabledBlinkFeatures.join(',')}`);
+  }
+  return finalArgs;
 }
 /**
  * Writes the `enable_do_not_track` preference into the profile's `Default/Preferences`.
